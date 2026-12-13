@@ -49,6 +49,39 @@
     "explorer": "https://sepolia.basescan.org/address/0xd8604826C40B57dA7472A1A813C10DC20Aa7555e#code"
   },
   "fightEscrow": {
+    "address": "0xf689733a4fE60E9aDAbe94Ea3f7c0f19019FCD44",
+    "deployTx": "0x62fed50b2d3cd239708edbcd483da3f28de305abd7903eaf595ee311bdc472a8",
+    "block": 71416521,
+    "token": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+    "tokenNote": "Circle test USDC on Base Sepolia (EIP-3009 receiveWithAuthorization present, version 2)",
+    "referee": "0xC3Abd6eD23D0b57dCBB0fA0C6F4f45eD745d2DB5",
+    "arbiter": "0x372a02FC8013013add49aD758eB682926E68750d",
+    "treasury": "0x25f2c0C83a53B95De574836671bd9aBB3df77c37",
+    "rakeTiers": [
+      {
+        "potFrom": "0",
+        "bps": 700
+      },
+      {
+        "potFrom": "100000000",
+        "bps": 500
+      },
+      {
+        "potFrom": "1000000000",
+        "bps": 300
+      }
+    ],
+    "challengeWindowSeconds": 60,
+    "matchDurationSeconds": 1800,
+    "abortGraceSeconds": 600,
+    "arbiterWindowSeconds": 86400,
+    "disputeBond": "5000000",
+    "minStake": "5000000",
+    "maxStake": "100000000",
+    "verified": false,
+    "note": "Gasless stakes (players sign, relayer pays gas). 60-second challenge window for quick test payouts; use the default 1800 for real use. An earlier deploy at 0x44E08f97Cfb5b7Fa67d0Ed0b3d37383fC5941FA0 (1800 s window) is unused."
+  },
+  "fightEscrowV1": {
     "address": "0x392562F8A8C6893313c14624f9940A9e496731AC",
     "deployTx": "0x0f99bea2d099f9dff8c446f47662e20da741d648ca719b663c8c15de7ff310dc",
     "block": 63160820,
@@ -65,6 +98,6 @@
     "minStake": "10000000",
     "maxStake": "100000000",
     "verified": false,
-    "note": "Test deployment with a 60-second challenge window so payouts are quick. Redeploy with the default 1800 for real use."
+    "note": "Superseded: flat 3% rake, no gasless signatures, old test token."
   }
 }
