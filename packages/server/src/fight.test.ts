@@ -188,6 +188,35 @@ describe("fight relay", () => {
   });
 });
 
+describe("fight relay route", () => {
+  const post = (path: string, body: string) => fetch(`http://${base}${path}`, { method: "POST", body });
+  it("is not there when no relayer is configured", async () => {
+    assert.equal((await post(`${FIGHT_PREFIX}/relay`, "{}")).status, 404);
+  });
+  it("hands a request to the relayer and returns its answer, refusing oversize and non-JSON bodies", async () => {
+    const seen: unknown[] = [];
+    const f2 = createFight({
+      gameDir: join(root, "game"), refDir: join(root, "ref"), keepAliveMs: 60_000, statsMs: 100, log: () => {},
+      relay: { submit: async (b, ip) => { seen.push([b, ip]); return { ok: true, status: 200, tx: "0xabc" }; }, watch: () => {}, sweep: async () => [], spentTodayWei: () => 0n },
+    });
+    const s2 = createServer((req, res) => { const u = new URL(req.url ?? "/", "http://x"); if (!f2.http(req, res, u.pathname, u.search)) { res.writeHead(404); res.end(); } });
+    await new Promise<void>((r) => s2.listen(0, "127.0.0.1", r));
+    const b2 = `127.0.0.1:${(s2.address() as { port: number }).port}`;
+    try {
+      const ok = await fetch(`http://${b2}${FIGHT_PREFIX}/relay`, { method: "POST", body: '{"action":"x"}', headers: { "x-forwarded-for": "9.9.9.9" } });
+      assert.equal(ok.status, 200);
+      assert.deepEqual(await ok.json(), { ok: true, tx: "0xabc" });
+      assert.deepEqual(seen[0], [{ action: "x" }, "9.9.9.9"]);
+      assert.equal((await fetch(`http://${b2}${FIGHT_PREFIX}/relay`, { method: "POST", body: "nope" })).status, 400);
+      assert.equal((await fetch(`http://${b2}${FIGHT_PREFIX}/relay`, { method: "POST", body: "x".repeat(20_000) })).status, 413);
+      assert.equal((await fetch(`http://${b2}${FIGHT_PREFIX}/relay`)).status, 405);
+    } finally {
+      f2.close();
+      await new Promise<void>((r) => s2.close(() => r()));
+    }
+  });
+});
+
 describe("fight config", () => {
   it("is off unless both folders are given, and says what is wrong", () => {
     assert.deepEqual(fightFromEnv({}), {});

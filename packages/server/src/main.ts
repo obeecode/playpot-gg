@@ -12,6 +12,7 @@ import { Room } from "./room.ts";
 import { JinxHost } from "./jinxHost.ts";
 import { createFight, fightFromEnv, FIGHT_PREFIX, type FightOptions } from "./fight.ts";
 import { createFightChain, type FightChain } from "./fightSettle.ts";
+import { createFightRelay } from "./fightRelay.ts";
 import { createAa } from "./aa.ts";
 import { PasskeyRegistry } from "./passkeys.ts";
 import { EmailAuth, brevoMailer, type Mailer } from "./email.ts";
@@ -297,13 +298,25 @@ export async function startServer(cfg: ServerConfig) {
     });
 
   let fightChain: FightChain | undefined;
+  let fightRelay: ReturnType<typeof createFightRelay> | undefined; // set once the chain is up; the chain's callbacks read it
   if (cfg.fight && cfg.fightEscrow) {
-    fightChain = await createFightChain({ rpcUrl: cfg.rpcUrl, escrow: cfg.fightEscrow, referee, relayer });
+    fightChain = await createFightChain({ rpcUrl: cfg.rpcUrl, escrow: cfg.fightEscrow, referee, relayer, onPlayers: (ps) => ps.forEach((p) => fightRelay?.watch(p)) });
+  }
+  // gasless staking: players sign in their own wallets, this relayer submits and pays the gas (see fightRelay.ts)
+  fightRelay = fightChain ? createFightRelay({ chain: fightChain.relayChain, log: (l) => console.log(l) }) : undefined;
+  if (fightChain) {
+    // after the relayer exists, so the players of results still waiting from before a restart are looked after too
     const found = await fightChain.recover().catch(() => 0);
     if (found > 0) console.log(`Fight: ${found} proposed result(s) from before the restart will be finalized when their windows end`);
   }
-  const fight = cfg.fight ? createFight({ ...cfg.fight, referee: cfg.fight.referee ?? referee, logDir: cfg.fight.logDir ?? join(cfg.dataDir, "fight-logs"), stakes: cfg.fight.stakes ?? fightChain }) : undefined;
-  const fightTimer = fightChain ? setInterval(() => void fightChain!.finalizeDue().catch(() => {}), 15_000) : undefined;
+  if (fightChain && fightRelay) void fightChain.treasury().then((t) => fightRelay?.watch(t)).catch(() => {});
+  const fight = cfg.fight ? createFight({ ...cfg.fight, relay: cfg.fight.relay ?? fightRelay, referee: cfg.fight.referee ?? referee, logDir: cfg.fight.logDir ?? join(cfg.dataDir, "fight-logs"), stakes: cfg.fight.stakes ?? fightChain }) : undefined;
+  const fightTimer = fightChain
+    ? setInterval(() => {
+        void fightChain!.finalizeDue().catch(() => {});
+        void fightRelay?.sweep().catch(() => {}); // sends winnings to the players' own wallets once their grace period is over
+      }, 15_000)
+    : undefined;
   const http = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     cors(res);
     if (req.method === "OPTIONS") return void res.writeHead(204).end();

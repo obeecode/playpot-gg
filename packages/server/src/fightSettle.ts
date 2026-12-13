@@ -5,6 +5,7 @@ import { hashTypedData, type Address, type Hex, type LocalAccount } from "viem";
 import { fightEscrowAbi } from "@playpot/game";
 import { Chain } from "./chain.ts";
 import { recoverJoin, type FightReplay } from "./fightLog.ts";
+import { TxQueue, type RelayCall, type RelayChain } from "./fightRelay.ts";
 
 export const OUTCOME_P1 = 1; // the host (player 1, the offer's creator) wins
 export const OUTCOME_P2 = 2; // the guest (player 2, the challenger) wins
@@ -102,15 +103,20 @@ export interface FightChain extends FightStakes {
   recover(lookBack?: number): Promise<number>;
   escrow: Address;
   chainId: number;
+  /** The same chain, as the gasless relayer uses it. Sends share this chain's queue, so two transactions never race for a nonce. */
+  relayChain: RelayChain;
+  /** Reads a match's players, to know whose winnings to look after. */
+  treasury(): Promise<Address>;
 }
 
 /** Reads matches from, and submits the referee's results to, a deployed FightEscrow. The relayer pays gas. */
-export async function createFightChain(opts: { rpcUrl: string; escrow: Address; referee: LocalAccount; relayer?: LocalAccount; now?: () => number }): Promise<FightChain> {
+export async function createFightChain(opts: { rpcUrl: string; escrow: Address; referee: LocalAccount; relayer?: LocalAccount; now?: () => number; queue?: TxQueue; onPlayers?: (players: Address[]) => void }): Promise<FightChain> {
   const relayer = opts.relayer ?? opts.referee;
   const chain = new Chain(opts.rpcUrl, opts.escrow, relayer, fightEscrowAbi);
   await chain.init();
   const domain = fightDomain(chain.chainId, opts.escrow);
   const now = opts.now ?? (() => Math.floor(Date.now() / 1000));
+  const queue = opts.queue ?? new TxQueue();
   const pending = new Map<bigint, number>(); // proposed matches by id, with the time their window ends
 
   const read = async (id: bigint): Promise<StakedMatch | undefined> => {
@@ -121,26 +127,54 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
     return { id, p1: m.p1, p2: m.p2, key1: m.key1, key2: m.key2, referee: m.referee, status: STATUSES[m.status] ?? "none", windowEnd: Number(m.windowEnd) };
   };
 
+  const relayChain: RelayChain = {
+    async simulate(call: RelayCall) {
+      await chain.pub.simulateContract({ account: relayer, address: opts.escrow, abi: fightEscrowAbi, functionName: call.functionName, args: call.args } as never);
+    },
+    async send(call: RelayCall) {
+      const h = await chain.wallet.writeContract({ chain: null, account: relayer, address: opts.escrow, abi: fightEscrowAbi, functionName: call.functionName, args: call.args } as never);
+      const r = (await chain.pub.waitForTransactionReceipt({ hash: h })) as { status: string; gasUsed: bigint; effectiveGasPrice: bigint; l1Fee?: bigint };
+      if (r.status !== "success") throw new Error("the transaction reverted");
+      return { tx: h, costWei: r.gasUsed * r.effectiveGasPrice + (r.l1Fee ?? 0n) }; // Base receipts also carry the L1 data fee
+    },
+    gasPriceWei: () => chain.pub.getGasPrice(),
+    claimable: async (a: Address) => (await chain.pub.readContract({ address: opts.escrow, abi: fightEscrowAbi, functionName: "claimable", args: [a] })) as bigint,
+    matchPlayers: async (id: bigint) => {
+      const m = await read(id);
+      if (m) return [m.p1, m.p2];
+      const o = (await chain.pub.readContract({ address: opts.escrow, abi: fightEscrowAbi, functionName: "offers", args: [id] })) as readonly [Address, ...unknown[]];
+      return o[0] ? [o[0]] : [];
+    },
+  };
+  // the relayer's sends and our own settle/finalize sends go through one queue
+  const queuedRelay: RelayChain = { ...relayChain, send: (call) => queue.run(() => relayChain.send(call)) };
+
   return {
     escrow: opts.escrow,
     chainId: chain.chainId,
+    relayChain: queuedRelay,
+    treasury: async () => (await chain.pub.readContract({ address: opts.escrow, abi: fightEscrowAbi, functionName: "treasury" })) as Address,
     match: read,
     async settle({ matchId, outcome, record, p1Score, p2Score }) {
       const m = await read(matchId);
       if (!m || m.status !== "active") throw new Error(`match ${matchId} is not active on the chain`);
       if (m.referee.toLowerCase() !== opts.referee.address.toLowerCase()) throw new Error(`match ${matchId} has a different referee`);
       const sigRef = await signFightResult(opts.referee, domain, { matchId, outcome, record, p1Score, p2Score });
-      const tx = await chain.wallet.writeContract({
-        chain: null,
-        account: relayer,
-        address: opts.escrow,
-        abi: fightEscrowAbi,
-        functionName: "settle",
-        args: [matchId, { outcome, record, p1Score, p2Score }, "0x", "0x", sigRef],
-      } as never);
-      await chain.pub.waitForTransactionReceipt({ hash: tx });
+      const tx = await queue.run(async () => {
+        const h = await chain.wallet.writeContract({
+          chain: null,
+          account: relayer,
+          address: opts.escrow,
+          abi: fightEscrowAbi,
+          functionName: "settle",
+          args: [matchId, { outcome, record, p1Score, p2Score }, "0x", "0x", sigRef],
+        } as never);
+        await chain.pub.waitForTransactionReceipt({ hash: h });
+        return h;
+      });
       const after = await read(matchId);
       if (after?.status === "proposed") pending.set(matchId, after.windowEnd);
+      opts.onPlayers?.([m.p1, m.p2]); // the relayer will send them their winnings once the window is over
       return { tx };
     },
     async finalizeDue() {
@@ -157,8 +191,10 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
           continue;
         }
         try {
-          const tx = await chain.wallet.writeContract({ chain: null, account: relayer, address: opts.escrow, abi: fightEscrowAbi, functionName: "finalize", args: [id] } as never);
-          await chain.pub.waitForTransactionReceipt({ hash: tx });
+          await queue.run(async () => {
+            const h = await chain.wallet.writeContract({ chain: null, account: relayer, address: opts.escrow, abi: fightEscrowAbi, functionName: "finalize", args: [id] } as never);
+            await chain.pub.waitForTransactionReceipt({ hash: h });
+          });
           pending.delete(id);
           done.push(id);
         } catch {
@@ -174,6 +210,7 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
         const m = await read(id);
         if (m?.status === "proposed" && m.referee.toLowerCase() === opts.referee.address.toLowerCase()) {
           pending.set(id, m.windowEnd);
+          opts.onPlayers?.([m.p1, m.p2]);
           found++;
         }
       }

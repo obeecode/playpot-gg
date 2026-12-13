@@ -13,6 +13,7 @@ import type { Address, LocalAccount } from "viem";
 import { WebSocketServer, type WebSocket } from "ws";
 import { FightLog, GUEST, HOST, recoverJoin, signVerdict, type FightLogFile, type FightReplay, type FightVerdict } from "./fightLog.ts";
 import { decideOutcome, matchOfRoom, stakedJoinOk, type FightOutcome, type FightStakes } from "./fightSettle.ts";
+import type { FightRelay } from "./fightRelay.ts";
 
 export const FIGHT_PREFIX = "/g/fight";
 export const FIGHT_WS_PATH = `${FIGHT_PREFIX}/ws`;
@@ -32,6 +33,7 @@ export interface FightOptions {
   verify?: boolean; // replay each finished record headless and sign a verdict (default: on when a referee is set and the referee script exists)
   replay?: (file: FightLogFile) => Promise<FightReplay>; // tests inject one
   replayTimeoutMs?: number;
+  relay?: FightRelay; // gasless staking: players sign, and POST /g/fight/relay submits for them (see fightRelay.ts)
   stakes?: FightStakes; // rooms named for an on-chain match (see roomForMatch) need a join signed with that match's key, and their result is settled on the chain
 }
 
@@ -148,6 +150,34 @@ export function createFight(o: FightOptions) {
     }
     if (rel.startsWith("/wds/")) {
       send(res, 404, "{}", MIME[".json"]);
+      return true;
+    }
+    if (rel === "/relay") {
+      if (req.method !== "POST" || !o.relay) {
+        send(res, o.relay ? 405 : 404, '{"error":"not available"}', MIME[".json"]);
+        return true;
+      }
+      const chunks: Buffer[] = [];
+      let size = 0, tooBig = false;
+      req.on("data", (c: Buffer) => {
+        size += c.length;
+        if (size > 16_384) tooBig = true;
+        else chunks.push(c);
+      });
+      req.on("end", () => {
+        if (tooBig) return send(res, 413, '{"error":"request too large"}', MIME[".json"]);
+        let body: unknown;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        } catch {
+          return send(res, 400, '{"error":"send JSON"}', MIME[".json"]);
+        }
+        const ip = String(req.headers["x-forwarded-for"] ?? req.socket.remoteAddress ?? "?").split(",")[0].trim();
+        o.relay!.submit(body, ip).then(
+          (r) => send(res, r.status, JSON.stringify(r.ok ? { ok: true, tx: r.tx } : { ok: false, error: r.error }), MIME[".json"]),
+          () => send(res, 500, '{"error":"relay failed"}', MIME[".json"]),
+        );
+      });
       return true;
     }
     if (req.method !== "GET" && req.method !== "HEAD") {
