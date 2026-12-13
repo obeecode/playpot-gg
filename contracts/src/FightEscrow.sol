@@ -55,6 +55,9 @@ contract FightEscrow {
     /// The token will only accept it from this contract, so a relayer can submit it but cannot change what it pays for.
     bytes32 public constant OFFER_INTENT_TYPEHASH = keccak256("PlayPotFightOffer(address escrow,address creator,uint256 stake,uint64 expiry,address sessionKey)");
     bytes32 public constant CHALLENGE_INTENT_TYPEHASH = keccak256("PlayPotFightChallenge(address escrow,uint256 id,address challenger,address sessionKey)");
+    bytes32 public constant CANCEL_TYPEHASH = keccak256("CancelOffer(uint256 id,uint256 deadline)");
+    bytes32 public constant CONCEDE_TYPEHASH = keccak256("Concede(uint256 id,address player,uint256 deadline)");
+    bytes32 public constant DISPUTE_INTENT_TYPEHASH = keccak256("PlayPotFightDispute(address escrow,uint256 id,address player)");
     bytes32 private constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     uint256 private constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
@@ -256,9 +259,21 @@ contract FightEscrow {
     }
 
     function cancelOffer(uint256 id) external {
+        if (offers[id].creator != msg.sender) revert NotPlayer();
+        _cancelOffer(id);
+    }
+
+    /// Gasless: the creator signs the cancellation and anyone submits it. The refund still only becomes claimable by the creator.
+    function cancelOfferWithSignature(uint256 id, uint256 deadline, bytes calldata signature) external {
+        if (block.timestamp > deadline) revert TooLate();
+        address creator = offers[id].creator;
+        if (!_validSignature(creator, _typedDigest(keccak256(abi.encode(CANCEL_TYPEHASH, id, deadline))), signature)) revert BadSignature();
+        _cancelOffer(id);
+    }
+
+    function _cancelOffer(uint256 id) internal {
         Offer storage o = offers[id];
         if (!o.open) revert WrongStatus();
-        if (o.creator != msg.sender) revert NotPlayer();
         o.open = false;
         _credit(o.creator, o.stake);
         emit OfferCancelled(id);
@@ -349,16 +364,33 @@ contract FightEscrow {
 
     /// A player who believes the proposed result is wrong freezes the funds and posts the bond. The arbiter then rules.
     function dispute(uint256 id) external {
+        _dispute(id, msg.sender);
+        if (disputeBond > 0) _pull(msg.sender, disputeBond);
+    }
+
+    /// Gasless: the player signs a USDC authorization for the bond, sealed to this exact dispute. It needs a bond, because the
+    /// bond payment is what proves the player asked for it (otherwise anyone could freeze a match in someone's name).
+    function disputeWithAuthorization(uint256 id, address player, Auth calldata auth) external {
+        if (disputeBond == 0) revert BadParam();
+        _dispute(id, player);
+        bytes32 nonce = keccak256(abi.encode(DISPUTE_INTENT_TYPEHASH, address(this), id, player));
+        IERC3009(address(token)).receiveWithAuthorization(player, address(this), disputeBond, auth.validAfter, auth.validBefore, nonce, auth.signature);
+    }
+
+    function disputeNonce(uint256 id, address player) external view returns (bytes32) {
+        return keccak256(abi.encode(DISPUTE_INTENT_TYPEHASH, address(this), id, player));
+    }
+
+    function _dispute(uint256 id, address who) internal {
         Match storage m = _matches[id];
         if (m.status != Status.Proposed) revert WrongStatus();
         if (block.timestamp >= m.windowEnd) revert TooLate();
-        if (msg.sender != m.p1 && msg.sender != m.p2) revert NotPlayer();
+        if (who != m.p1 && who != m.p2) revert NotPlayer();
         m.status = Status.Disputed;
-        m.disputer = msg.sender;
+        m.disputer = who;
         m.bond = disputeBond;
         m.windowEnd = uint64(block.timestamp) + arbiterWindow;
-        if (disputeBond > 0) _pull(msg.sender, disputeBond);
-        emit Disputed(id, msg.sender, m.windowEnd);
+        emit Disputed(id, who, m.windowEnd);
     }
 
     /// The arbiter's ruling. If it matches the disputed proposal the disputer loses the bond to the other player; otherwise
@@ -390,11 +422,22 @@ contract FightEscrow {
 
     /// A player gives up: the other wins, with the normal rake. Only while the match is active (no result proposed yet).
     function concede(uint256 id) external {
+        _concede(id, msg.sender);
+    }
+
+    /// Gasless: the player signs "I concede match id" and anyone submits it.
+    function concedeWithSignature(uint256 id, address player, uint256 deadline, bytes calldata signature) external {
+        if (block.timestamp > deadline) revert TooLate();
+        if (!_validSignature(player, _typedDigest(keccak256(abi.encode(CONCEDE_TYPEHASH, id, player, deadline))), signature)) revert BadSignature();
+        _concede(id, player);
+    }
+
+    function _concede(uint256 id, address who) internal {
         Match storage m = _matches[id];
         if (m.status != Status.Active) revert WrongStatus();
-        if (msg.sender != m.p1 && msg.sender != m.p2) revert NotPlayer();
-        emit Conceded(id, msg.sender);
-        _finish(id, m, msg.sender == m.p1 ? O_P2 : O_P1);
+        if (who != m.p1 && who != m.p2) revert NotPlayer();
+        emit Conceded(id, who);
+        _finish(id, m, who == m.p1 ? O_P2 : O_P1);
     }
 
     /// Nothing settled by the deadline: anyone can refund both stakes. No rake.
@@ -414,6 +457,14 @@ contract FightEscrow {
         emit Claimed(msg.sender, amount);
     }
 
+    /// Pays an account's winnings to that same account. Anyone may call it (our relayer does, once a result is final), so winners
+    /// receive their money without doing anything. It can only ever pay the account itself.
+    function claimFor(address account) external returns (uint256 amount) {
+        amount = _takeClaimable(account);
+        _push(account, amount);
+        emit Claimed(account, amount);
+    }
+
     /// Gasless cash-out: the account signs "pay my winnings of exactly this amount to this address" and anyone may submit it.
     /// The destination and amount are in the signature, so the submitter cannot redirect the money. Works for ordinary
     /// wallets (ECDSA) and for smart-contract wallets (ERC-1271).
@@ -421,15 +472,17 @@ contract FightEscrow {
         if (block.timestamp > deadline) revert TooLate();
         if (to == address(0) || to == address(this)) revert BadParam();
         if (amount == 0 || claimable[account] != amount) revert BadParam();
-        bytes32 digest = keccak256(
-            abi.encodePacked("\x19\x01", domainSeparator, keccak256(abi.encode(CLAIM_TYPEHASH, account, to, amount, claimNonce[account], deadline)))
-        );
+        bytes32 digest = _typedDigest(keccak256(abi.encode(CLAIM_TYPEHASH, account, to, amount, claimNonce[account], deadline)));
         if (!_validSignature(account, digest, signature)) revert BadSignature();
         claimNonce[account]++;
         _takeClaimable(account);
         _push(to, amount);
         emit Claimed(account, amount);
         emit ClaimedTo(account, to, amount);
+    }
+
+    function _typedDigest(bytes32 structHash) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
     }
 
     function _takeClaimable(address who) internal returns (uint256 amount) {

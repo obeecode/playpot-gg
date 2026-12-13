@@ -147,4 +147,68 @@ contract FightEscrowGaslessTest is FightFixture {
         escrow.claimWithSignature(address(w), dest, owed, deadline, _sig(PK_P1, _claimDigest(address(w), dest, owed, deadline)));
         assertEq(token.balanceOf(dest), owed);
     }
+
+    function test_claimForPaysOnlyTheAccountItself() public {
+        uint256 id = _gaslessMatch();
+        _propose(id, 1);
+        vm.warp(block.timestamp + WINDOW + 1);
+        escrow.finalize(id);
+        uint256 owed = escrow.claimable(p1);
+        uint256 before = token.balanceOf(p1);
+        vm.prank(relayer);
+        escrow.claimFor(p1);
+        assertEq(token.balanceOf(p1) - before, owed);
+        vm.prank(relayer);
+        vm.expectRevert(FightEscrow.BadParam.selector);
+        escrow.claimFor(p1);
+    }
+
+    function _typed(bytes32 structHash) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19\x01", escrow.domainSeparator(), structHash));
+    }
+
+    function test_signedCancelReturnsTheStakeOnlyForTheCreator() public {
+        uint256 id = escrow.nextId();
+        uint64 exp = uint64(block.timestamp + 1 days);
+        FightEscrow.Auth memory a = _auth(PK_P1, STAKE, escrow.offerNonce(p1, STAKE, exp, k1), block.timestamp + 1 hours);
+        vm.prank(relayer);
+        escrow.createOfferWithAuthorization(p1, STAKE, exp, k1, a);
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 h = keccak256(abi.encode(escrow.CANCEL_TYPEHASH(), id, deadline));
+        bytes memory wrong = _sig(PK_P2, _typed(h));
+        bytes memory good = _sig(PK_P1, _typed(h));
+        vm.startPrank(relayer);
+        vm.expectRevert(FightEscrow.BadSignature.selector);
+        escrow.cancelOfferWithSignature(id, deadline, wrong);
+        escrow.cancelOfferWithSignature(id, deadline, good);
+        vm.stopPrank();
+        assertEq(escrow.claimable(p1), STAKE);
+    }
+
+    function test_signedConcedeOnlyByThePlayer() public {
+        uint256 id = _gaslessMatch();
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 h = keccak256(abi.encode(escrow.CONCEDE_TYPEHASH(), id, p1, deadline));
+        bytes memory byP2 = _sig(PK_P2, _typed(h));
+        vm.startPrank(relayer);
+        vm.expectRevert(FightEscrow.BadSignature.selector);
+        escrow.concedeWithSignature(id, p1, deadline, byP2);
+        escrow.concedeWithSignature(id, p1, deadline, _sig(PK_P1, _typed(h)));
+        vm.stopPrank();
+        assertGt(escrow.claimable(p2), 0);
+    }
+
+    function test_gaslessDisputePaysTheBondBySignature() public {
+        uint256 id = _gaslessMatch();
+        _propose(id, 1);
+        FightEscrow.Auth memory a = _auth(PK_P2, BOND, escrow.disputeNonce(id, p2), block.timestamp + 1 hours);
+        uint256 before = token.balanceOf(p2);
+        vm.startPrank(relayer);
+        vm.expectRevert(bytes("invalid signature"));
+        escrow.disputeWithAuthorization(id, p1, a); // p2's bond cannot dispute in p1's name
+        escrow.disputeWithAuthorization(id, p2, a);
+        vm.stopPrank();
+        assertEq(before - token.balanceOf(p2), BOND);
+        assertEq(uint256(escrow.getMatch(id).status), uint256(FightEscrow.Status.Disputed));
+    }
 }
