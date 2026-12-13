@@ -14,6 +14,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { FightLog, GUEST, HOST, recoverJoin, signVerdict, type FightLogFile, type FightReplay, type FightVerdict } from "./fightLog.ts";
 import { decideOutcome, matchOfRoom, stakedJoinOk, type FightOutcome, type FightStakes } from "./fightSettle.ts";
 import type { FightRelay } from "./fightRelay.ts";
+import type { FightLobby } from "./fightLobby.ts";
 
 export const FIGHT_PREFIX = "/g/fight";
 export const FIGHT_WS_PATH = `${FIGHT_PREFIX}/ws`;
@@ -33,6 +34,7 @@ export interface FightOptions {
   verify?: boolean; // replay each finished record headless and sign a verdict (default: on when a referee is set and the referee script exists)
   replay?: (file: FightLogFile) => Promise<FightReplay>; // tests inject one
   replayTimeoutMs?: number;
+  lobby?: FightLobby; // what the lobby page reads: GET /g/fight/lobby/config|offers|account|match
   relay?: FightRelay; // gasless staking: players sign, and POST /g/fight/relay submits for them (see fightRelay.ts)
   stakes?: FightStakes; // rooms named for an on-chain match (see roomForMatch) need a join signed with that match's key, and their result is settled on the chain
 }
@@ -150,6 +152,26 @@ export function createFight(o: FightOptions) {
     }
     if (rel.startsWith("/wds/")) {
       send(res, 404, "{}", MIME[".json"]);
+      return true;
+    }
+    if (rel.startsWith("/lobby/")) {
+      const lobby = o.lobby;
+      if (!lobby || (req.method !== "GET" && req.method !== "HEAD")) {
+        send(res, lobby ? 405 : 404, '{"error":"not available"}', MIME[".json"]);
+        return true;
+      }
+      const q = new URLSearchParams(search);
+      const answer = (p: Promise<unknown>) =>
+        p.then(
+          (v) => send(res, v === undefined ? 404 : 200, JSON.stringify(v === undefined ? { error: "not found" } : v), MIME[".json"]),
+          () => send(res, 502, '{"error":"the chain did not answer: try again"}', MIME[".json"]),
+        );
+      const what = rel.slice("/lobby/".length);
+      if (what === "config") answer(lobby.config());
+      else if (what === "offers") answer(lobby.offers());
+      else if (what === "account") answer(lobby.account(q.get("addr") ?? ""));
+      else if (what === "match") answer(lobby.match(q.get("id") ?? ""));
+      else send(res, 404, '{"error":"not found"}', MIME[".json"]);
       return true;
     }
     if (rel === "/relay") {

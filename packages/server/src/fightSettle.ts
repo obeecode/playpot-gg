@@ -6,6 +6,7 @@ import { fightEscrowAbi } from "@playpot/game";
 import { Chain } from "./chain.ts";
 import { recoverJoin, type FightReplay } from "./fightLog.ts";
 import { TxQueue, type RelayCall, type RelayChain } from "./fightRelay.ts";
+import type { LobbyReader, RawOffer } from "./fightLobby.ts";
 
 export const OUTCOME_P1 = 1; // the host (player 1, the offer's creator) wins
 export const OUTCOME_P2 = 2; // the guest (player 2, the challenger) wins
@@ -105,8 +106,9 @@ export interface FightChain extends FightStakes {
   chainId: number;
   /** The same chain, as the gasless relayer uses it. Sends share this chain's queue, so two transactions never race for a nonce. */
   relayChain: RelayChain;
-  /** Reads a match's players, to know whose winnings to look after. */
   treasury(): Promise<Address>;
+  /** Read-only chain access for the lobby page (see fightLobby.ts). */
+  lobbyReader: LobbyReader;
 }
 
 /** Reads matches from, and submits the referee's results to, a deployed FightEscrow. The relayer pays gas. */
@@ -149,9 +151,69 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
   // the relayer's sends and our own settle/finalize sends go through one queue
   const queuedRelay: RelayChain = { ...relayChain, send: (call) => queue.run(() => relayChain.send(call)) };
 
+  const esc = (functionName: string, args: unknown[] = []) => chain.pub.readContract({ address: opts.escrow, abi: fightEscrowAbi, functionName, args } as never);
+  const tokenAddr = (await esc("token")) as Address;
+  const tokenAbi = [
+    { type: "function", name: "name", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] },
+    { type: "function", name: "balanceOf", stateMutability: "view", inputs: [{ type: "address" }], outputs: [{ type: "uint256" }] },
+    { type: "function", name: "version", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] },
+  ] as const;
+  const lobbyReader: LobbyReader = {
+    async config() {
+      const [name, minStake, maxStake, disputeBond, window, tiers] = await Promise.all([
+        chain.pub.readContract({ address: tokenAddr, abi: tokenAbi, functionName: "name" }) as Promise<string>,
+        esc("minStake") as Promise<bigint>,
+        esc("maxStake") as Promise<bigint>,
+        esc("disputeBond") as Promise<bigint>,
+        esc("challengeWindow") as Promise<bigint>,
+        esc("rakeTiers") as Promise<readonly [readonly bigint[], readonly number[]]>,
+      ]);
+      // Circle's USDC reports version "2"; the test token has no version() and uses "2" too
+      const version = await (chain.pub.readContract({ address: tokenAddr, abi: tokenAbi, functionName: "version" }) as Promise<string>).catch(() => "2");
+      return {
+        chainId: chain.chainId,
+        escrow: opts.escrow,
+        token: tokenAddr,
+        tokenDomain: { name, version },
+        minStake,
+        maxStake,
+        disputeBond,
+        challengeWindowSec: Number(window),
+        tiers: tiers[0].map((f, i) => ({ floor: f, bps: Number(tiers[1][i]) })),
+      };
+    },
+    nextId: async () => (await esc("nextId")) as bigint,
+    async offers(ids) {
+      type Row = readonly [Address, Address, bigint, bigint, boolean];
+      const toOffer = (r: Row | undefined): RawOffer | undefined => (r ? { creator: r[0], sessionKey: r[1], stake: r[2], expiry: r[3], open: r[4] } : undefined);
+      const one = async (id: bigint) => toOffer((await esc("offers", [id]).catch(() => undefined)) as Row | undefined);
+      let out: Array<RawOffer | undefined> = [];
+      let failed: number[] = ids.map((_, i) => i);
+      try {
+        // Multicall3 sits at the same address on Base and Base Sepolia; the client here has no chain object to look it up from
+        const rows = (await chain.pub.multicall({
+          allowFailure: true,
+          multicallAddress: "0xcA11bde05977b3631167028862bE2a173976CA11",
+          contracts: ids.map((id) => ({ address: opts.escrow, abi: fightEscrowAbi, functionName: "offers", args: [id] })),
+        } as never)) as Array<{ status: string; result?: Row }>;
+        out = rows.map((x) => (x.status === "success" ? toOffer(x.result) : undefined));
+        failed = rows.flatMap((x, i) => (x.status === "success" ? [] : [i]));
+      } catch {
+        out = ids.map(() => undefined);
+      }
+      // a chain without Multicall3 (a local test chain), or a row that failed: read those one by one, newest first, a bounded number
+      for (const i of failed.slice(0, 60)) out[i] = await one(ids[i]);
+      return out;
+    },
+    balance: async (a) => (await chain.pub.readContract({ address: tokenAddr, abi: tokenAbi, functionName: "balanceOf", args: [a] })) as bigint,
+    claimable: async (a) => (await esc("claimable", [a])) as bigint,
+    match: read,
+  };
+
   return {
     escrow: opts.escrow,
     chainId: chain.chainId,
+    lobbyReader,
     relayChain: queuedRelay,
     treasury: async () => (await chain.pub.readContract({ address: opts.escrow, abi: fightEscrowAbi, functionName: "treasury" })) as Address,
     match: read,

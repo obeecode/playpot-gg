@@ -217,6 +217,33 @@ describe("fight relay route", () => {
   });
 });
 
+describe("fight lobby routes", () => {
+  it("serves the lobby reads, and 404s without a lobby", async () => {
+    assert.equal((await get(`${FIGHT_PREFIX}/lobby/offers`)).status, 404);
+    const lobby = {
+      config: async () => ({ chainId: 84532 }),
+      offers: async () => ({ now: 1, offers: [] }),
+      account: async (a: string) => (a === "0x00000000000000000000000000000000000000a1" ? { tokens: "5", claimable: "0" } : undefined),
+      match: async () => undefined,
+    };
+    const f2 = createFight({ gameDir: join(root, "game"), refDir: join(root, "ref"), keepAliveMs: 60_000, statsMs: 100, log: () => {}, lobby });
+    const s2 = createServer((req, res) => { const u = new URL(req.url ?? "/", "http://x"); if (!f2.http(req, res, u.pathname, u.search)) { res.writeHead(404); res.end(); } });
+    await new Promise<void>((r) => s2.listen(0, "127.0.0.1", r));
+    const b2 = `127.0.0.1:${(s2.address() as { port: number }).port}`;
+    try {
+      assert.deepEqual(await (await fetch(`http://${b2}${FIGHT_PREFIX}/lobby/config`)).json(), { chainId: 84532 });
+      assert.deepEqual(await (await fetch(`http://${b2}${FIGHT_PREFIX}/lobby/offers`)).json(), { now: 1, offers: [] });
+      assert.deepEqual(await (await fetch(`http://${b2}${FIGHT_PREFIX}/lobby/account?addr=0x00000000000000000000000000000000000000a1`)).json(), { tokens: "5", claimable: "0" });
+      assert.equal((await fetch(`http://${b2}${FIGHT_PREFIX}/lobby/account?addr=nope`)).status, 404);
+      assert.equal((await fetch(`http://${b2}${FIGHT_PREFIX}/lobby/nothing`)).status, 404);
+      assert.equal((await fetch(`http://${b2}${FIGHT_PREFIX}/lobby/offers`, { method: "POST" })).status, 405);
+    } finally {
+      f2.close();
+      await new Promise<void>((r) => s2.close(() => r()));
+    }
+  });
+});
+
 describe("fight config", () => {
   it("is off unless both folders are given, and says what is wrong", () => {
     assert.deepEqual(fightFromEnv({}), {});
