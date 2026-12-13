@@ -7,6 +7,18 @@ interface IERC20Minimal {
     function balanceOf(address who) external view returns (uint256);
 }
 
+interface IERC3009 {
+    function receiveWithAuthorization(
+        address from,
+        address to,
+        uint256 value,
+        uint256 validAfter,
+        uint256 validBefore,
+        bytes32 nonce,
+        bytes calldata signature
+    ) external;
+}
+
 /// Escrow for 1v1 real-time Fight matches (testnet v0).
 ///
 /// A real-time match cannot be replayed on-chain, so this contract does not try to judge it. The referee replays the recorded
@@ -37,6 +49,12 @@ contract FightEscrow {
 
     bytes32 public constant RESULT_TYPEHASH =
         keccak256("FightResult(uint256 matchId,uint8 outcome,bytes32 record,uint8 p1Score,uint8 p2Score)");
+    /// What a player signs to take their winnings out to any address, without sending a transaction or holding gas.
+    bytes32 public constant CLAIM_TYPEHASH = keccak256("Claim(address account,address to,uint256 amount,uint256 nonce,uint256 deadline)");
+    /// The USDC authorization a player signs to stake carries a nonce that is the hash of the exact offer or challenge it pays for.
+    /// The token will only accept it from this contract, so a relayer can submit it but cannot change what it pays for.
+    bytes32 public constant OFFER_INTENT_TYPEHASH = keccak256("PlayPotFightOffer(address escrow,address creator,uint256 stake,uint64 expiry,address sessionKey)");
+    bytes32 public constant CHALLENGE_INTENT_TYPEHASH = keccak256("PlayPotFightChallenge(address escrow,uint256 id,address challenger,address sessionKey)");
     bytes32 private constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     uint256 private constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
@@ -53,6 +71,13 @@ contract FightEscrow {
         uint256 disputeBond;
         uint256 minStake;
         uint256 maxStake;
+    }
+
+    /// A USDC authorization (EIP-3009) the player signed: valid between the two times, with the signature itself.
+    struct Auth {
+        uint256 validAfter;
+        uint256 validBefore;
+        bytes signature;
     }
 
     /// What the referee signs about a finished match.
@@ -114,6 +139,7 @@ contract FightEscrow {
     mapping(uint256 => Offer) public offers;
     mapping(uint256 => Match) internal _matches;
     mapping(address => uint256) public claimable;
+    mapping(address => uint256) public claimNonce; // replay protection for claimWithSignature
 
     event OfferCreated(uint256 indexed id, address indexed creator, uint256 stake, uint64 expiry, address sessionKey);
     event OfferCancelled(uint256 indexed id);
@@ -124,6 +150,7 @@ contract FightEscrow {
     event Settled(uint256 indexed id, uint8 outcome);
     event Aborted(uint256 indexed id);
     event Claimed(address indexed who, uint256 amount);
+    event ClaimedTo(address indexed account, address indexed to, uint256 amount);
 
     error NotOwner();
     error PausedErr();
@@ -198,12 +225,34 @@ contract FightEscrow {
     // --------------------------------------------------------------- offers
 
     function createOffer(uint256 stake, uint64 expiry, address sessionKey) external returns (uint256 id) {
-        if (paused) revert PausedErr();
-        if (stake < minStake || stake > maxStake || sessionKey == address(0) || expiry <= block.timestamp) revert BadParam();
-        id = nextId++;
-        offers[id] = Offer(msg.sender, sessionKey, stake, expiry, true);
+        id = _openOffer(msg.sender, stake, expiry, sessionKey);
         _pull(msg.sender, stake);
-        emit OfferCreated(id, msg.sender, stake, expiry, sessionKey);
+    }
+
+    /// The gasless version: the creator signs a USDC authorization (EIP-3009) and anyone, normally our relayer, submits it.
+    function createOfferWithAuthorization(address creator, uint256 stake, uint64 expiry, address sessionKey, Auth calldata auth)
+        external
+        returns (uint256 id)
+    {
+        id = _openOffer(creator, stake, expiry, sessionKey);
+        bytes32 nonce = offerNonce(creator, stake, expiry, sessionKey);
+        IERC3009(address(token)).receiveWithAuthorization(creator, address(this), stake, auth.validAfter, auth.validBefore, nonce, auth.signature);
+    }
+
+    function offerNonce(address creator, uint256 stake, uint64 expiry, address sessionKey) public view returns (bytes32) {
+        return keccak256(abi.encode(OFFER_INTENT_TYPEHASH, address(this), creator, stake, expiry, sessionKey));
+    }
+
+    function challengeNonce(uint256 id, address challenger, address sessionKey) public view returns (bytes32) {
+        return keccak256(abi.encode(CHALLENGE_INTENT_TYPEHASH, address(this), id, challenger, sessionKey));
+    }
+
+    function _openOffer(address creator, uint256 stake, uint64 expiry, address sessionKey) internal returns (uint256 id) {
+        if (paused) revert PausedErr();
+        if (creator == address(0) || stake < minStake || stake > maxStake || sessionKey == address(0) || expiry <= block.timestamp) revert BadParam();
+        id = nextId++;
+        offers[id] = Offer(creator, sessionKey, stake, expiry, true);
+        emit OfferCreated(id, creator, stake, expiry, sessionKey);
     }
 
     function cancelOffer(uint256 id) external {
@@ -228,16 +277,28 @@ contract FightEscrow {
 
     /// One atomic call: pulls the challenger's matching stake and starts the match.
     function challenge(uint256 id, address sessionKey) external {
+        uint256 stake = _startMatch(id, msg.sender, sessionKey);
+        _pull(msg.sender, stake);
+    }
+
+    /// The gasless version: the challenger signs a USDC authorization (EIP-3009) and anyone, normally our relayer, submits it.
+    function challengeWithAuthorization(uint256 id, address challenger, address sessionKey, Auth calldata auth) external {
+        uint256 stake = _startMatch(id, challenger, sessionKey);
+        bytes32 nonce = challengeNonce(id, challenger, sessionKey);
+        IERC3009(address(token)).receiveWithAuthorization(challenger, address(this), stake, auth.validAfter, auth.validBefore, nonce, auth.signature);
+    }
+
+    function _startMatch(uint256 id, address challenger, address sessionKey) internal returns (uint256 stake) {
         if (paused) revert PausedErr();
         Offer storage o = offers[id];
         if (!o.open) revert WrongStatus();
         if (block.timestamp > o.expiry) revert TooLate();
-        if (msg.sender == o.creator || sessionKey == address(0) || sessionKey == o.sessionKey) revert BadParam();
+        if (challenger == address(0) || challenger == o.creator || sessionKey == address(0) || sessionKey == o.sessionKey) revert BadParam();
         o.open = false;
 
         Match storage m = _matches[id];
         m.p1 = o.creator;
-        m.p2 = msg.sender;
+        m.p2 = challenger;
         m.key1 = o.sessionKey;
         m.key2 = sessionKey;
         m.referee = referee;
@@ -246,8 +307,7 @@ contract FightEscrow {
         m.rakeBps = rakeBpsFor(o.stake * 2);
         m.status = Status.Active;
         m.deadline = uint64(block.timestamp) + matchDuration + abortGrace;
-
-        _pull(msg.sender, o.stake);
+        stake = o.stake;
         emit Challenged(id, m.p1, m.p2, m.key1, m.key2, m.stake, m.referee);
     }
 
@@ -349,12 +409,41 @@ contract FightEscrow {
     }
 
     function claim() external returns (uint256 amount) {
-        amount = claimable[msg.sender];
-        if (amount == 0) revert BadParam();
-        claimable[msg.sender] = 0;
-        totalCredited -= amount;
+        amount = _takeClaimable(msg.sender);
         _push(msg.sender, amount);
         emit Claimed(msg.sender, amount);
+    }
+
+    /// Gasless cash-out: the account signs "pay my winnings of exactly this amount to this address" and anyone may submit it.
+    /// The destination and amount are in the signature, so the submitter cannot redirect the money. Works for ordinary
+    /// wallets (ECDSA) and for smart-contract wallets (ERC-1271).
+    function claimWithSignature(address account, address to, uint256 amount, uint256 deadline, bytes calldata signature) external {
+        if (block.timestamp > deadline) revert TooLate();
+        if (to == address(0) || to == address(this)) revert BadParam();
+        if (amount == 0 || claimable[account] != amount) revert BadParam();
+        bytes32 digest = keccak256(
+            abi.encodePacked("\x19\x01", domainSeparator, keccak256(abi.encode(CLAIM_TYPEHASH, account, to, amount, claimNonce[account], deadline)))
+        );
+        if (!_validSignature(account, digest, signature)) revert BadSignature();
+        claimNonce[account]++;
+        _takeClaimable(account);
+        _push(to, amount);
+        emit Claimed(account, amount);
+        emit ClaimedTo(account, to, amount);
+    }
+
+    function _takeClaimable(address who) internal returns (uint256 amount) {
+        amount = claimable[who];
+        if (amount == 0) revert BadParam();
+        claimable[who] = 0;
+        totalCredited -= amount;
+    }
+
+    /// ECDSA for ordinary accounts, ERC-1271 for contract wallets.
+    function _validSignature(address signer, bytes32 digest, bytes calldata sig) internal view returns (bool) {
+        if (signer.code.length == 0) return _recover(digest, sig) == signer;
+        (bool ok, bytes memory ret) = signer.staticcall(abi.encodeWithSelector(0x1626ba7e, digest, sig));
+        return ok && ret.length >= 32 && bytes4(ret) == 0x1626ba7e;
     }
 
     // ---------------------------------------------------------------- views
