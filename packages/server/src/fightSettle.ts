@@ -88,6 +88,7 @@ export interface StakedMatch {
   referee: Address;
   status: StakeStatus;
   windowEnd: number;
+  deadline?: number;
 }
 
 /** What the relay needs from the chain. Tests inject a fake. */
@@ -125,10 +126,36 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
 
   const read = async (id: bigint): Promise<StakedMatch | undefined> => {
     const m = (await chain.pub.readContract({ address: opts.escrow, abi: fightEscrowAbi, functionName: "getMatch", args: [id] })) as {
-      p1: Address; p2: Address; key1: Address; key2: Address; referee: Address; status: number; windowEnd: bigint;
+      p1: Address; p2: Address; key1: Address; key2: Address; referee: Address; status: number; windowEnd: bigint; deadline: bigint;
     };
     if (m.status === 0) return undefined;
-    return { id, p1: m.p1, p2: m.p2, key1: m.key1, key2: m.key2, referee: m.referee, status: STATUSES[m.status] ?? "none", windowEnd: Number(m.windowEnd) };
+    return { id, p1: m.p1, p2: m.p2, key1: m.key1, key2: m.key2, referee: m.referee, status: STATUSES[m.status] ?? "none", windowEnd: Number(m.windowEnd), deadline: Number(m.deadline) };
+  };
+
+  // A match nobody settled (the players never connected, or the server was down) is refunded in full once its deadline passes.
+  let lastAbortScan = 0;
+  const abortStale = async () => {
+    if (Date.now() - lastAbortScan < 60_000) return;
+    lastAbortScan = Date.now();
+    try {
+      const next = (await chain.pub.readContract({ address: opts.escrow, abi: fightEscrowAbi, functionName: "nextId" })) as bigint;
+      const chainNow = Number((await chain.pub.getBlock()).timestamp);
+      for (let id = next - 1n; id >= 1n && next - id <= 40n; id--) {
+        const m = await read(id);
+        if (!m || m.status !== "active" || (m.deadline ?? Infinity) >= chainNow) continue;
+        try {
+          await queue.run(async () => {
+            const h = await chain.wallet.writeContract({ chain: null, account: relayer, address: opts.escrow, abi: fightEscrowAbi, functionName: "abort", args: [id] } as never);
+            await chain.pub.waitForTransactionReceipt({ hash: h });
+          });
+          opts.onPlayers?.([m.p1, m.p2]); // the relayer sends them their refund
+        } catch {
+          // someone else aborted it first, or the node hiccuped: look again next time
+        }
+      }
+    } catch {
+      // the node is unreachable: try again at the next scan
+    }
   };
 
   const relayChain: RelayChain = {
@@ -250,6 +277,7 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
     },
     async finalizeDue() {
       const done: bigint[] = [];
+      await abortStale();
       if (pending.size === 0) return done;
       // the chain's clock decides when a window has ended; the wall clock is only a fallback for a chain that has been idle
       const chainNow = Number((await chain.pub.getBlock()).timestamp);
