@@ -258,20 +258,20 @@ contract FightEscrowGaslessTest is FightFixture {
         FightEscrow.Auth memory a1 = _auth(PK_P1, STAKE, n, t.validBefore);
         FightEscrow.Auth memory a2 = _auth(PK_P2, STAKE, n, t.validBefore);
 
-        FightEscrow.Terms memory same = t;
+        FightEscrow.Terms memory same = _terms(block.timestamp + 5 minutes, STAKE);
         same.challenger = p1;
         vm.startPrank(relayer);
         vm.expectRevert(FightEscrow.BadParam.selector);
         escrow.startWithAuthorizations(same, a1, a2);
-        FightEscrow.Terms memory keys = t;
+        FightEscrow.Terms memory keys = _terms(block.timestamp + 5 minutes, STAKE);
         keys.challengerKey = k1;
         vm.expectRevert(FightEscrow.BadParam.selector);
         escrow.startWithAuthorizations(keys, a1, a2);
         FightEscrow.Terms memory low = _terms(block.timestamp + 5 minutes, 1);
         vm.expectRevert(FightEscrow.BadParam.selector);
         escrow.startWithAuthorizations(low, a1, a2);
-        FightEscrow.Auth memory skewed = a1;
-        skewed.validBefore = a1.validBefore + 1;
+        FightEscrow.Auth memory skewed = _auth(PK_P1, STAKE, n, t.validBefore);
+        skewed.validBefore = t.validBefore + 1;
         vm.expectRevert(FightEscrow.BadParam.selector);
         escrow.startWithAuthorizations(t, skewed, a2);
         vm.stopPrank();
