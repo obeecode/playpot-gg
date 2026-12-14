@@ -481,7 +481,8 @@ export function createFight(o: FightOptions) {
     }
     const sig = u.searchParams.get("sig");
     const claimed = u.searchParams.get("addr");
-    const refuse = () => {
+    const refuse = (why = "not allowed") => {
+      log(`[fight] refused ${role} for room ${code}: ${why}`);
       socket.write("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n");
       socket.destroy();
     };
@@ -491,16 +492,18 @@ export function createFight(o: FightOptions) {
       const goodSig = sig && /^0x[0-9a-fA-F]{130}$/.test(sig) ? (sig as `0x${string}`) : undefined;
       if (stakedId !== undefined) {
         // a room named for an on-chain match: only that match's two players, each proving their per-match key, while it is active
-        if (!o.stakes || !goodSig) return refuse();
-        const m = await o.stakes.match(stakedId).catch(() => undefined);
-        if (!m) return refuse();
+        if (!o.stakes) return refuse("no chain reader configured");
+        if (!goodSig) return refuse("no join signature in the page address");
+        const m = await o.stakes.match(stakedId).catch((e: Error) => { log(`[fight] chain read failed: ${e.message.slice(0, 160)}`); return undefined; });
+        if (!m) return refuse(`match ${stakedId} not found on the chain`);
         who = await stakedJoinOk(m, role, code, goodSig);
-        if (!who) return refuse();
+        if (!who) return refuse(m.status !== "active" ? `match is ${m.status}` : `signature is not from this match's ${role} key`);
       } else {
         if (goodSig) who = await recoverJoin(code, role, goodSig);
         if (who && claimed && who.toLowerCase() !== claimed.toLowerCase()) who = undefined;
-        if ((o.requireAuth || sig) && !who) return refuse();
+        if ((o.requireAuth || sig) && !who) return refuse("bad signature");
       }
+      log(`[fight] ${role} joined room ${code}`);
       wss.handleUpgrade(req, socket, head, (ws) => admit(ws, code, role, who));
     })();
     return true;
