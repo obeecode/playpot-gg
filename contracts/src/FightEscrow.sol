@@ -55,6 +55,9 @@ contract FightEscrow {
     /// The token will only accept it from this contract, so a relayer can submit it but cannot change what it pays for.
     bytes32 public constant OFFER_INTENT_TYPEHASH = keccak256("PlayPotFightOffer(address escrow,address creator,uint256 stake,uint64 expiry,address sessionKey)");
     bytes32 public constant CHALLENGE_INTENT_TYPEHASH = keccak256("PlayPotFightChallenge(address escrow,uint256 id,address challenger,address sessionKey)");
+    bytes32 public constant START_INTENT_TYPEHASH = keccak256(
+        "PlayPotFightStart(address escrow,address creator,address challenger,uint256 stake,address creatorKey,address challengerKey,uint64 validBefore,bytes32 salt)"
+    );
     bytes32 public constant CANCEL_TYPEHASH = keccak256("CancelOffer(uint256 id,uint256 deadline)");
     bytes32 public constant CONCEDE_TYPEHASH = keccak256("Concede(uint256 id,address player,uint256 deadline)");
     bytes32 public constant DISPUTE_INTENT_TYPEHASH = keccak256("PlayPotFightDispute(address escrow,uint256 id,address player)");
@@ -97,6 +100,18 @@ contract FightEscrow {
         uint256 stake;
         uint64 expiry;
         bool open;
+    }
+
+    /// What two players agree to when a staked match starts. Both sign a USDC authorization whose nonce is the hash of these terms,
+    /// so a stake can only ever be taken for exactly this match, and only when both stakes are taken in the same call.
+    struct Terms {
+        address creator;
+        address challenger;
+        address creatorKey;
+        address challengerKey;
+        uint256 stake;
+        uint64 validBefore;
+        bytes32 salt;
     }
 
     struct Match {
@@ -310,20 +325,51 @@ contract FightEscrow {
         if (block.timestamp > o.expiry) revert TooLate();
         if (challenger == address(0) || challenger == o.creator || sessionKey == address(0) || sessionKey == o.sessionKey) revert BadParam();
         o.open = false;
+        stake = o.stake;
+        _begin(id, o.creator, challenger, o.sessionKey, sessionKey, stake);
+    }
 
+    function _begin(uint256 id, address p1, address p2, address key1, address key2, uint256 stake) internal {
         Match storage m = _matches[id];
-        m.p1 = o.creator;
-        m.p2 = challenger;
-        m.key1 = o.sessionKey;
-        m.key2 = sessionKey;
+        m.p1 = p1;
+        m.p2 = p2;
+        m.key1 = key1;
+        m.key2 = key2;
         m.referee = referee;
         m.arbiter = arbiter;
-        m.stake = o.stake;
-        m.rakeBps = rakeBpsFor(o.stake * 2);
+        m.stake = stake;
+        m.rakeBps = rakeBpsFor(stake * 2);
         m.status = Status.Active;
         m.deadline = uint64(block.timestamp) + matchDuration + abortGrace;
-        stake = o.stake;
-        emit Challenged(id, m.p1, m.p2, m.key1, m.key2, m.stake, m.referee);
+        emit Challenged(id, p1, p2, key1, key2, stake, m.referee);
+    }
+
+    // ------------------------------------------------- start with two signatures
+
+    /// The nonce both players' USDC authorizations must carry for these exact terms.
+    function startNonce(Terms calldata t) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(START_INTENT_TYPEHASH, address(this), t.creator, t.challenger, t.stake, t.creatorKey, t.challengerKey, t.validBefore, t.salt)
+        );
+    }
+
+    /// Nothing is locked while players browse, offer or accept. When both press Start, each has signed a USDC payment for these exact
+    /// terms, and this one call takes both stakes and starts the match, so nobody can be left locked in alone. Anyone may submit it
+    /// (normally our relayer, which pays the gas); it cannot change a term, because the terms are inside what each player signed.
+    function startWithAuthorizations(Terms calldata t, Auth calldata creatorAuth, Auth calldata challengerAuth) external returns (uint256 id) {
+        if (paused) revert PausedErr();
+        if (
+            t.creator == address(0) || t.challenger == address(0) || t.creator == t.challenger || t.creatorKey == address(0)
+                || t.challengerKey == address(0) || t.creatorKey == t.challengerKey || t.stake < minStake || t.stake > maxStake
+        ) revert BadParam();
+        if (block.timestamp > t.validBefore) revert TooLate();
+        if (creatorAuth.validBefore != t.validBefore || challengerAuth.validBefore != t.validBefore) revert BadParam();
+        id = nextId++;
+        _begin(id, t.creator, t.challenger, t.creatorKey, t.challengerKey, t.stake);
+        bytes32 nonce = startNonce(t);
+        IERC3009 tk = IERC3009(address(token));
+        tk.receiveWithAuthorization(t.creator, address(this), t.stake, creatorAuth.validAfter, t.validBefore, nonce, creatorAuth.signature);
+        tk.receiveWithAuthorization(t.challenger, address(this), t.stake, challengerAuth.validAfter, t.validBefore, nonce, challengerAuth.signature);
     }
 
     // ----------------------------------------------------------- settlement

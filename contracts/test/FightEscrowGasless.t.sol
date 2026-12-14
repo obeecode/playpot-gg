@@ -211,4 +211,81 @@ contract FightEscrowGaslessTest is FightFixture {
         assertEq(before - token.balanceOf(p2), BOND);
         assertEq(uint256(escrow.getMatch(id).status), uint256(FightEscrow.Status.Disputed));
     }
+
+    // ---- start with two signatures: nothing locks until both press Start ----
+
+    function _terms(uint256 validBefore, uint256 stake) internal view returns (FightEscrow.Terms memory t) {
+        t = FightEscrow.Terms(p1, p2, k1, k2, stake, uint64(validBefore), keccak256("salt"));
+    }
+
+    function test_startTakesBothStakesInOneCallAndOnlyForTheSignedTerms() public {
+        FightEscrow.Terms memory t = _terms(block.timestamp + 5 minutes, STAKE);
+        bytes32 n = escrow.startNonce(t);
+        FightEscrow.Auth memory a1 = _auth(PK_P1, STAKE, n, t.validBefore);
+        FightEscrow.Auth memory a2 = _auth(PK_P2, STAKE, n, t.validBefore);
+        uint256 id = escrow.nextId();
+        uint256 b1 = token.balanceOf(p1);
+        assertEq(token.balanceOf(address(escrow)), 0);
+
+        // a changed term breaks both signatures; the same payment twice is not two players
+        FightEscrow.Terms memory other = _terms(block.timestamp + 5 minutes, STAKE);
+        other.challengerKey = address(0xCAFE);
+        vm.startPrank(relayer);
+        vm.expectRevert(bytes("invalid signature"));
+        escrow.startWithAuthorizations(other, a1, a2);
+        vm.expectRevert(bytes("invalid signature"));
+        escrow.startWithAuthorizations(t, a1, a1);
+        assertEq(token.balanceOf(p1), b1); // nothing moved
+
+        assertEq(escrow.startWithAuthorizations(t, a1, a2), id);
+        vm.expectRevert(bytes("authorization is used"));
+        escrow.startWithAuthorizations(t, a1, a2);
+        vm.stopPrank();
+
+        FightEscrow.Match memory m = escrow.getMatch(id);
+        assertEq(m.p1, p1);
+        assertEq(m.p2, p2);
+        assertEq(m.key1, k1);
+        assertEq(m.key2, k2);
+        assertEq(uint256(m.status), uint256(FightEscrow.Status.Active));
+        assertEq(token.balanceOf(address(escrow)), STAKE * 2);
+        assertEq(b1 - token.balanceOf(p1), STAKE);
+    }
+
+    function test_startKeepsTheLimitsAndRefusesLateOrMismatchedRequests() public {
+        FightEscrow.Terms memory t = _terms(block.timestamp + 5 minutes, STAKE);
+        bytes32 n = escrow.startNonce(t);
+        FightEscrow.Auth memory a1 = _auth(PK_P1, STAKE, n, t.validBefore);
+        FightEscrow.Auth memory a2 = _auth(PK_P2, STAKE, n, t.validBefore);
+
+        FightEscrow.Terms memory same = t;
+        same.challenger = p1;
+        vm.startPrank(relayer);
+        vm.expectRevert(FightEscrow.BadParam.selector);
+        escrow.startWithAuthorizations(same, a1, a2);
+        FightEscrow.Terms memory keys = t;
+        keys.challengerKey = k1;
+        vm.expectRevert(FightEscrow.BadParam.selector);
+        escrow.startWithAuthorizations(keys, a1, a2);
+        FightEscrow.Terms memory low = _terms(block.timestamp + 5 minutes, 1);
+        vm.expectRevert(FightEscrow.BadParam.selector);
+        escrow.startWithAuthorizations(low, a1, a2);
+        FightEscrow.Auth memory skewed = a1;
+        skewed.validBefore = a1.validBefore + 1;
+        vm.expectRevert(FightEscrow.BadParam.selector);
+        escrow.startWithAuthorizations(t, skewed, a2);
+        vm.stopPrank();
+
+        vm.prank(address(this));
+        escrow.setPaused(true);
+        vm.prank(relayer);
+        vm.expectRevert(FightEscrow.PausedErr.selector);
+        escrow.startWithAuthorizations(t, a1, a2);
+        escrow.setPaused(false);
+
+        vm.warp(t.validBefore + 1);
+        vm.prank(relayer);
+        vm.expectRevert(FightEscrow.TooLate.selector);
+        escrow.startWithAuthorizations(t, a1, a2);
+    }
 }
