@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { verifyTypedData, type Address, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { BOARD_ACCEPT_TYPES, BOARD_OFFER_TYPES, BOARD_WITHDRAW_TYPES, boardDomain, createFightBoard, startNonce, type BoardChain, type StartTerms } from "./fightBoard.ts";
+import { BOARD_ACCEPT_TYPES, BOARD_OFFER_TYPES, BOARD_SESSION_TYPES, BOARD_WITHDRAW_TYPES, boardDomain, createFightBoard, startNonce, type BoardChain, type StartTerms } from "./fightBoard.ts";
 import type { RelayResult } from "./fightRelay.ts";
 
 const ESCROW = "0x00000000000000000000000000000000000000e5" as Address;
@@ -154,5 +154,71 @@ describe("offer board", () => {
     assert.equal(r.body.status, "accepted");
     assert.match(String(r.body.note), /could not be taken/);
     assert.equal(r.body.creatorReady, false);
+  });
+
+  describe("session keys", () => {
+    const browser = privateKeyToAccount(generatePrivateKey());
+    const authorize = async (s: ReturnType<typeof setup>, owner = alice, key = browser.address, secs = 3600) => {
+      const expiry = BigInt(s.now() + secs);
+      const signature = await owner.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_SESSION_TYPES, primaryType: "BoardSession", message: { owner: owner.address, key, expiry } });
+      return { owner: owner.address, key, expiry: expiry.toString(), signature };
+    };
+    const offerBy = async (s: ReturnType<typeof setup>, signer: typeof alice, session: unknown, who = alice) => {
+      const message = { creator: who.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: keyA, salt: rnd() };
+      const signature = await signer.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_OFFER_TYPES, primaryType: "Offer", message });
+      return s.board.offer({ creator: who.address, stake: "10000000", expiry: message.expiry.toString(), sessionKey: keyA, salt: message.salt, signature, session }, "1.1.1.1");
+    };
+
+    it("an offer signed by a browser key the wallet authorized is accepted", async () => {
+      const s = setup();
+      const r = await offerBy(s, browser, await authorize(s));
+      assert.equal(r.status, 200);
+    });
+    it("refuses a session the wallet did not sign, an expired one, one for another wallet, and one that lasts too long", async () => {
+      const s = setup();
+      const forged = { ...(await authorize(s, eve)), owner: alice.address }; // eve's signature claiming to be alice's
+      assert.equal((await offerBy(s, browser, forged)).status, 401);
+      const old = await authorize(s);
+      s.advance(4000);
+      assert.equal((await offerBy(s, browser, old)).status, 401);
+      const bobs = await authorize(s, bob);
+      assert.equal((await offerBy(s, browser, bobs)).status, 422); // alice posting with bob's session
+      assert.equal((await offerBy(s, browser, await authorize(s, alice, browser.address, 3 * 86_400))).status, 422);
+    });
+    it("a session key cannot sign for someone else's offer, and a stranger's key is refused", async () => {
+      const s = setup();
+      const stranger = privateKeyToAccount(generatePrivateKey());
+      assert.equal((await offerBy(s, stranger, await authorize(s))).status, 422);
+    });
+    it("accepting and withdrawing work with a session too, but starting still needs the wallet's own payment signature", async () => {
+      const s = setup();
+      const { id } = await post(s);
+      const sess = await authorize(s, bob);
+      const message = { offerId: id, challenger: bob.address, sessionKey: keyB, salt: rnd() };
+      const signature = await browser.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_ACCEPT_TYPES, primaryType: "Accept", message });
+      assert.equal((await s.board.accept({ id, challenger: bob.address, sessionKey: keyB, salt: message.salt, signature, session: sess }, "2.2.2.2")).status, 200);
+      const w = await browser.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_WITHDRAW_TYPES, primaryType: "Withdraw", message: { offerId: id, who: bob.address } });
+      assert.equal((await s.board.withdraw({ id, who: bob.address, signature: w, session: sess }, "2.2.2.2")).status, 200);
+      // the browser key cannot pay: a payment signed by it does not verify as bob's
+      await accept(s, id);
+      const terms = (s.board.get(id) as { terms: Record<string, string> }).terms;
+      const t: StartTerms = { ...(terms as unknown as StartTerms), stake: BigInt(terms.stake), validBefore: BigInt(terms.validBefore) };
+      const pm = { from: bob.address, to: ESCROW, value: t.stake, validAfter: 0n, validBefore: t.validBefore, nonce: startNonce(ESCROW, t) };
+      const bad = await browser.signTypedData({ domain: { name: "USDC", version: "2", chainId: CFG.chainId, verifyingContract: TOKEN }, types: RECEIVE, primaryType: "ReceiveWithAuthorization", message: pm });
+      assert.equal((await s.board.start({ id, player: bob.address, validAfter: "0", signature: bad }, "3.3.3.3")).status, 422);
+    });
+    it("lists the matches an address has played, newest first", async () => {
+      const s = setup();
+      const { id } = await post(s);
+      await accept(s, id);
+      await pay(s, id, alice);
+      await pay(s, id, bob);
+      const m = s.board.matches(alice.address);
+      assert.equal(m.length, 1);
+      assert.equal(m[0].role, "host");
+      assert.equal(m[0].matchId, "9");
+      assert.equal((s.board.matches(bob.address)[0] as { role: string }).role, "guest");
+      assert.equal(s.board.matches(eve.address).length, 0);
+    });
   });
 });

@@ -83,6 +83,15 @@ export const BOARD_WITHDRAW_TYPES = {
     { name: "who", type: "address" },
   ],
 } as const;
+/** One wallet signature that lets a browser key post, accept and withdraw for a while. It can never move money: Start still needs the wallet. */
+export const BOARD_SESSION_TYPES = {
+  BoardSession: [
+    { name: "owner", type: "address" },
+    { name: "key", type: "address" },
+    { name: "expiry", type: "uint64" },
+  ],
+} as const;
+export const MAX_SESSION_SEC = 25 * 3600;
 export const boardDomain = (chainId: number, escrow: Address) => ({ name: "PlayPot Fight Board", version: "1", chainId, verifyingContract: escrow });
 
 export const START_INTENT_TYPEHASH = keccak256(
@@ -130,6 +139,8 @@ export interface FightBoard {
   get(id: string): Record<string, unknown> | undefined;
   /** Everything live that involves this address, as creator or challenger. */
   mine(addr: string): Record<string, unknown>[];
+  /** Matches this address has played or is playing (newest first), for the My Matches page and the reconnect prompt. */
+  matches(addr: string, limit?: number): Record<string, unknown>[];
   /** Expires old offers and reopens acceptances nobody started. Called on reads, and from a timer. */
   tick(): void;
 }
@@ -155,7 +166,10 @@ export function createFightBoard(o: BoardOptions): FightBoard {
     if (!o.file) return;
     try {
       mkdirSync(dirname(o.file), { recursive: true });
-      const keep = [...offers.values()].filter((s) => s.status === "open" || s.status === "accepted" || now() - (s.acceptedAt ?? s.createdAt) < 3600);
+      // live offers stay; finished matches stay as each player's history (the newest 2000); dead offers go after an hour
+      const finished = [...offers.values()].filter((s) => s.status === "started").sort((a, b) => (b.acceptedAt ?? b.createdAt) - (a.acceptedAt ?? a.createdAt)).slice(0, 2000);
+      const keepStarted = new Set(finished.map((s) => s.id));
+      const keep = [...offers.values()].filter((s) => s.status === "open" || s.status === "accepted" || keepStarted.has(s.id) || (s.status !== "started" && now() - (s.acceptedAt ?? s.createdAt) < 3600));
       writeFileSync(o.file + ".tmp", JSON.stringify(keep));
       renameSync(o.file + ".tmp", o.file);
     } catch (e) {
@@ -224,6 +238,34 @@ export function createFightBoard(o: BoardOptions): FightBoard {
     return n;
   };
 
+  // wallet-signed session authorizations already checked (a contract wallet costs a chain call each time), by hash, with their expiry
+  const sessions = new Map<string, number>();
+  type Typed = { domain: Record<string, unknown>; types: Record<string, unknown>; primaryType: string; message: Record<string, unknown> };
+  /** Checks that `actor` signed `typed`: with their own wallet, or with a browser key their wallet authorized. Returns the refusal, or undefined when fine. */
+  const authorize = async (actor: Address, typed: Typed, sig: Hex, rawSession: unknown, cfg: LobbyConfig): Promise<Res | undefined> => {
+    try {
+      if (rawSession === undefined || rawSession === null) return (await o.chain.verify(actor, typed, sig)) ? undefined : fail(422, "that signature does not match");
+      const r = rawSession as Record<string, unknown>;
+      const owner = addr(r.owner), key = addr(r.key), expiry = num(r.expiry), auth = hex(r.signature);
+      if (!owner || !key || expiry === undefined || !auth) return fail(400, "bad session");
+      if (owner !== actor) return fail(422, "this session belongs to another wallet");
+      const t = now();
+      if (expiry <= BigInt(t)) return fail(401, "session: your sign-in has expired");
+      if (expiry > BigInt(t + MAX_SESSION_SEC)) return fail(422, "that session lasts too long");
+      const msg = { owner, key, expiry };
+      const sessionTyped = { domain: boardDomain(cfg.chainId, cfg.escrow), types: BOARD_SESSION_TYPES, primaryType: "BoardSession", message: msg };
+      const h = hashTypedData(sessionTyped as never) + auth;
+      if (!sessions.has(h)) {
+        if (!(await o.chain.verify(owner, sessionTyped, auth))) return fail(401, "session: that sign-in was not signed by your wallet");
+        if (sessions.size > 5000) for (const [k, e] of sessions) if (e < t) sessions.delete(k);
+        sessions.set(h, Number(expiry));
+      }
+      return (await o.chain.verify(key, typed, sig)) ? undefined : fail(422, "that signature does not match");
+    } catch {
+      return fail(502, "the chain did not answer: try again");
+    }
+  };
+
   return {
     tick,
     async offer(body, ip) {
@@ -243,13 +285,8 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       const message = { creator, stake, expiry, sessionKey, salt };
       const id = hashTypedData({ domain: boardDomain(cfg.chainId, cfg.escrow), types: BOARD_OFFER_TYPES, primaryType: "Offer", message });
       if (offers.has(id)) return fail(409, "that offer is already posted");
-      let valid = false;
-      try {
-        valid = await o.chain.verify(creator, { domain: boardDomain(cfg.chainId, cfg.escrow), types: BOARD_OFFER_TYPES, primaryType: "Offer", message }, sig);
-      } catch {
-        return fail(502, "the chain did not answer: try again");
-      }
-      if (!valid) return fail(422, "that signature does not match this offer");
+      const bad = await authorize(creator, { domain: boardDomain(cfg.chainId, cfg.escrow), types: BOARD_OFFER_TYPES, primaryType: "Offer", message }, sig, b.session, cfg);
+      if (bad) return bad;
       try {
         if ((await o.chain.balance(creator)) < stake) return fail(422, "your wallet does not hold enough USDC for this stake");
       } catch {
@@ -276,8 +313,9 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       if (busy(challenger) >= perCreator) return fail(429, "you have too many live offers and acceptances: finish one first");
       const cfg = await o.chain.config();
       const message = { offerId, challenger, sessionKey, salt };
+      const bad = await authorize(challenger, { domain: boardDomain(cfg.chainId, cfg.escrow), types: BOARD_ACCEPT_TYPES, primaryType: "Accept", message }, sig, b.session, cfg);
+      if (bad) return bad;
       try {
-        if (!(await o.chain.verify(challenger, { domain: boardDomain(cfg.chainId, cfg.escrow), types: BOARD_ACCEPT_TYPES, primaryType: "Accept", message }, sig))) return fail(422, "that signature does not match");
         if ((await o.chain.balance(challenger)) < BigInt(s.stake)) return fail(422, "your wallet does not hold enough USDC for this stake");
       } catch {
         return fail(502, "the chain did not answer: try again");
@@ -379,11 +417,8 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       if (s.status !== "open" && s.status !== "accepted") return ok(view(s));
       if (who !== s.creator && who !== s.challenger) return fail(403, "you are not a player in this offer");
       const cfg = await o.chain.config();
-      try {
-        if (!(await o.chain.verify(who, { domain: boardDomain(cfg.chainId, cfg.escrow), types: BOARD_WITHDRAW_TYPES, primaryType: "Withdraw", message: { offerId, who } }, sig))) return fail(422, "that signature does not match");
-      } catch {
-        return fail(502, "the chain did not answer: try again");
-      }
+      const bad = await authorize(who, { domain: boardDomain(cfg.chainId, cfg.escrow), types: BOARD_WITHDRAW_TYPES, primaryType: "Withdraw", message: { offerId, who } }, sig, b.session, cfg);
+      if (bad) return bad;
       if (s.starting) return fail(409, "this match is starting right now");
       if (who === s.creator) s.status = "cancelled";
       else reopen(s, "the challenger backed out");
@@ -400,6 +435,15 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       tick();
       const s = offers.get(id);
       return s ? view(s) : undefined;
+    },
+    matches(a, limit = 50) {
+      const x = addr(a);
+      if (!x) return [];
+      return [...offers.values()]
+        .filter((s) => s.status === "started" && s.matchId !== undefined && (s.creator === x || s.challenger === x))
+        .sort((p, q) => (q.acceptedAt ?? q.createdAt) - (p.acceptedAt ?? p.createdAt))
+        .slice(0, Math.max(1, Math.min(limit, 200)))
+        .map((s) => ({ matchId: s.matchId, offerId: s.id, role: s.creator === x ? "host" : "guest", opponent: s.creator === x ? s.challenger : s.creator, stake: s.stake, at: s.acceptedAt ?? s.createdAt, tx: s.tx }));
     },
     mine(a) {
       tick();

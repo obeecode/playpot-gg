@@ -121,7 +121,7 @@ export function createFightLobby(r: LobbyReader, opts: { lookBack?: number; ttlM
       if (!/^\d{1,18}$/.test(id)) return undefined;
       const m = await r.match(BigInt(id));
       if (!m) return undefined;
-      return { id, p1: m.p1, p2: m.p2, key1: m.key1, key2: m.key2, status: m.status, windowEnd: m.windowEnd };
+      return { id, p1: m.p1, p2: m.p2, key1: m.key1, key2: m.key2, status: m.status, windowEnd: m.windowEnd, deadline: m.deadline ?? 0, outcome: m.outcome ?? 0, p1Score: m.p1Score ?? 0, p2Score: m.p2Score ?? 0 };
     },
   };
 }

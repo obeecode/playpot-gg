@@ -89,6 +89,9 @@ export interface StakedMatch {
   status: StakeStatus;
   windowEnd: number;
   deadline?: number;
+  outcome?: number; // 1 host won, 2 guest won, 3 void; 0 while nothing is proposed (or after an abort refund)
+  p1Score?: number;
+  p2Score?: number;
 }
 
 /** What the relay needs from the chain. Tests inject a fake. */
@@ -126,10 +129,10 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
 
   const read = async (id: bigint): Promise<StakedMatch | undefined> => {
     const m = (await chain.pub.readContract({ address: opts.escrow, abi: fightEscrowAbi, functionName: "getMatch", args: [id] })) as {
-      p1: Address; p2: Address; key1: Address; key2: Address; referee: Address; status: number; windowEnd: bigint; deadline: bigint;
+      p1: Address; p2: Address; key1: Address; key2: Address; referee: Address; status: number; windowEnd: bigint; deadline: bigint; outcome: number; p1Score: number; p2Score: number;
     };
     if (m.status === 0) return undefined;
-    return { id, p1: m.p1, p2: m.p2, key1: m.key1, key2: m.key2, referee: m.referee, status: STATUSES[m.status] ?? "none", windowEnd: Number(m.windowEnd), deadline: Number(m.deadline) };
+    return { id, p1: m.p1, p2: m.p2, key1: m.key1, key2: m.key2, referee: m.referee, status: STATUSES[m.status] ?? "none", windowEnd: Number(m.windowEnd), deadline: Number(m.deadline), outcome: Number(m.outcome), p1Score: Number(m.p1Score), p2Score: Number(m.p2Score) };
   };
 
   // A match nobody settled (the players never connected, or the server was down) is refunded in full once its deadline passes.
