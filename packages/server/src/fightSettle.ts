@@ -1,7 +1,7 @@
 // Settling staked Fight matches: the basic rules for deciding an outcome from a replay, the referee's EIP-712 result signature for
 // FightEscrow, and the adapter that reads matches from the chain and submits the result. The rules below are the interim ones;
 // the launch rules will replace decideOutcome without touching the rest.
-import { hashTypedData, type Address, type Hex, type LocalAccount } from "viem";
+import { hashTypedData, toEventSelector, type Address, type Hex, type LocalAccount } from "viem";
 import { fightEscrowAbi } from "@playpot/game";
 import { Chain } from "./chain.ts";
 import { recoverJoin, type FightReplay } from "./fightLog.ts";
@@ -107,6 +107,8 @@ export interface FightChain extends FightStakes {
   /** The same chain, as the gasless relayer uses it. Sends share this chain's queue, so two transactions never race for a nonce. */
   relayChain: RelayChain;
   treasury(): Promise<Address>;
+  /** Checks a typed-data signature, contract wallets included (used by the offer board). */
+  verifyTyped(address: Address, typed: { domain: Record<string, unknown>; types: Record<string, unknown>; primaryType: string; message: Record<string, unknown> }, signature: Hex): Promise<boolean>;
   /** Read-only chain access for the lobby page (see fightLobby.ts). */
   lobbyReader: LobbyReader;
 }
@@ -135,9 +137,15 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
     },
     async send(call: RelayCall) {
       const h = await chain.wallet.writeContract({ chain: null, account: relayer, address: opts.escrow, abi: fightEscrowAbi, functionName: call.functionName, args: call.args } as never);
-      const r = (await chain.pub.waitForTransactionReceipt({ hash: h })) as { status: string; gasUsed: bigint; effectiveGasPrice: bigint; l1Fee?: bigint };
+      const r = (await chain.pub.waitForTransactionReceipt({ hash: h })) as { status: string; gasUsed: bigint; effectiveGasPrice: bigint; l1Fee?: bigint; logs?: Array<{ address: string; topics: readonly string[] }> };
       if (r.status !== "success") throw new Error("the transaction reverted");
-      return { tx: h, costWei: r.gasUsed * r.effectiveGasPrice + (r.l1Fee ?? 0n) }; // Base receipts also carry the L1 data fee
+      let matchId: bigint | undefined;
+      if (call.functionName === "startWithAuthorizations") {
+        const topic = toEventSelector("Challenged(uint256,address,address,address,address,uint256,address)");
+        const l = r.logs?.find((x) => x.address.toLowerCase() === opts.escrow.toLowerCase() && x.topics[0] === topic);
+        if (l) matchId = BigInt(l.topics[1]);
+      }
+      return { tx: h, costWei: r.gasUsed * r.effectiveGasPrice + (r.l1Fee ?? 0n), matchId }; // Base receipts also carry the L1 data fee
     },
     gasPriceWei: () => chain.pub.getGasPrice(),
     claimable: async (a: Address) => (await chain.pub.readContract({ address: opts.escrow, abi: fightEscrowAbi, functionName: "claimable", args: [a] })) as bigint,
@@ -215,6 +223,7 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
     chainId: chain.chainId,
     lobbyReader,
     relayChain: queuedRelay,
+    verifyTyped: (address, typed, signature) => chain.pub.verifyTypedData({ address, signature, ...typed } as never) as Promise<boolean>,
     treasury: async () => (await chain.pub.readContract({ address: opts.escrow, abi: fightEscrowAbi, functionName: "treasury" })) as Address,
     match: read,
     async settle({ matchId, outcome, record, p1Score, p2Score }) {

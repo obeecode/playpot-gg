@@ -167,3 +167,25 @@ describe("payout sweep", () => {
     assert.equal(paid.length, 2);
   });
 });
+
+describe("relay start", () => {
+  const TERMS = { creator: A, challenger: B, creatorKey: KEY, challengerKey: "0x00000000000000000000000000000000000000d4", stake: "5000000", validBefore: "1900000000", salt: "0x" + "11".repeat(32) };
+  const START = { action: "start", terms: TERMS, creatorAuth: AUTH, challengerAuth: AUTH };
+  it("turns a start into one startWithAuthorizations call and returns the match id", async () => {
+    const p = parseRelayRequest(START);
+    assert.ok(!("error" in p));
+    if (!("error" in p)) {
+      assert.equal(p.call.functionName, "startWithAuthorizations");
+      assert.equal(p.call.args.length, 3);
+    }
+    const { chain } = fakeChain({ send: async () => ({ tx: ("0x" + "01".repeat(32)) as Hex, costWei: 1n, matchId: 7n }) });
+    const r = await createFightRelay({ chain }).submit(START, "1.1.1.1");
+    assert.equal(r.ok, true);
+    assert.equal(r.matchId, "7");
+  });
+  it("refuses a start with missing terms or authorizations", () => {
+    for (const b of [{ ...START, terms: undefined }, { ...START, creatorAuth: undefined }, { ...START, terms: { ...TERMS, salt: "0x12" } }]) {
+      assert.ok("error" in parseRelayRequest(b));
+    }
+  });
+});

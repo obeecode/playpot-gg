@@ -14,6 +14,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { FightLog, GUEST, HOST, recoverJoin, signVerdict, type FightLogFile, type FightReplay, type FightVerdict } from "./fightLog.ts";
 import { decideOutcome, matchOfRoom, stakedJoinOk, type FightOutcome, type FightStakes } from "./fightSettle.ts";
 import type { FightRelay } from "./fightRelay.ts";
+import type { FightBoard } from "./fightBoard.ts";
 import type { FightLobby } from "./fightLobby.ts";
 
 export const FIGHT_PREFIX = "/g/fight";
@@ -36,6 +37,7 @@ export interface FightOptions {
   replayTimeoutMs?: number;
   lobby?: FightLobby; // what the lobby page reads: GET /g/fight/lobby/config|offers|account|match
   relay?: FightRelay; // gasless staking: players sign, and POST /g/fight/relay submits for them (see fightRelay.ts)
+  board?: FightBoard; // free offers: GET /g/fight/board/offers|offer|mine, POST /g/fight/board/offer|accept|start|withdraw (see fightBoard.ts)
   stakes?: FightStakes; // rooms named for an on-chain match (see roomForMatch) need a join signed with that match's key, and their result is settled on the chain
 }
 
@@ -172,6 +174,46 @@ export function createFight(o: FightOptions) {
       else if (what === "account") answer(lobby.account(q.get("addr") ?? ""));
       else if (what === "match") answer(lobby.match(q.get("id") ?? ""));
       else send(res, 404, '{"error":"not found"}', MIME[".json"]);
+      return true;
+    }
+    if (rel.startsWith("/board/")) {
+      const board = o.board;
+      const what = rel.slice("/board/".length);
+      if (!board) return send(res, 404, '{"error":"not available"}', MIME[".json"]), true;
+      const json = (status: number, v: unknown) => send(res, status, JSON.stringify(v), MIME[".json"]);
+      if (req.method === "GET") {
+        const q = new URLSearchParams(search.replace(/^\?/, ""));
+        if (what === "offers") board.list().then((v) => json(200, v), () => json(502, { error: "the chain did not answer: try again" }));
+        else if (what === "offer") {
+          const v = board.get(q.get("id") ?? "");
+          json(v ? 200 : 404, v ?? { error: "not found" });
+        } else if (what === "mine") json(200, { offers: board.mine(q.get("addr") ?? "") });
+        else json(404, { error: "not found" });
+        return true;
+      }
+      const act = what === "offer" ? board.offer : what === "accept" ? board.accept : what === "start" ? board.start : what === "withdraw" ? board.withdraw : undefined;
+      if (req.method !== "POST" || !act) return json(req.method === "POST" ? 404 : 405, { error: "not available" }), true;
+      const chunks: Buffer[] = [];
+      let size = 0, tooBig = false;
+      req.on("data", (c: Buffer) => {
+        size += c.length;
+        if (size > 16_384) tooBig = true;
+        else chunks.push(c);
+      });
+      req.on("end", () => {
+        if (tooBig) return json(413, { error: "request too large" });
+        let body: unknown;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        } catch {
+          return json(400, { error: "send JSON" });
+        }
+        const ip = String(req.headers["x-forwarded-for"] ?? req.socket.remoteAddress ?? "?").split(",")[0].trim();
+        act.call(board, body, ip).then(
+          (r) => json(r.status, r.body),
+          () => json(500, { error: "the board failed" }),
+        );
+      });
       return true;
     }
     if (rel === "/relay") {

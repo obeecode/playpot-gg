@@ -18,7 +18,7 @@ export interface RelayChain {
   /** Throws, with the contract's reason, if the call would fail now. */
   simulate(call: RelayCall): Promise<void>;
   /** Sends the call and waits for it to be mined. Returns the transaction and the gas it cost in wei. */
-  send(call: RelayCall): Promise<{ tx: Hex; costWei: bigint }>;
+  send(call: RelayCall): Promise<{ tx: Hex; costWei: bigint; matchId?: bigint }>;
   gasPriceWei(): Promise<bigint>;
   claimable(account: Address): Promise<bigint>;
   /** The two players of a match, so the winner of a concession or dispute gets looked after too. */
@@ -42,6 +42,8 @@ export interface RelayOptions {
 export interface RelayResult {
   ok: boolean;
   tx?: Hex;
+  /** For a start: the id of the match that was created. */
+  matchId?: string;
   error?: string;
   status: number; // an HTTP status to answer with
 }
@@ -83,6 +85,17 @@ export function parseRelayRequest(body: unknown): { call: RelayCall; who: Addres
       const id = uint(b.id), challenger = addr(b.challenger), sessionKey = addr(b.sessionKey), a = auth(b.auth);
       if (id === undefined || !challenger || !sessionKey || !a) return bad("challenge");
       return { who: challenger, call: { functionName: "challengeWithAuthorization", args: [id, challenger, sessionKey, a] } };
+    }
+    case "start": {
+      const t = b.terms as Json | undefined;
+      if (!t || typeof t !== "object") return bad("start");
+      const creator = addr(t.creator), challenger = addr(t.challenger), creatorKey = addr(t.creatorKey), challengerKey = addr(t.challengerKey);
+      const stake = uint(t.stake), validBefore = uint(t.validBefore, 2n ** 64n - 1n);
+      const salt = typeof t.salt === "string" && /^0x[0-9a-fA-F]{64}$/.test(t.salt) ? (t.salt as Hex) : undefined;
+      const ca = auth(b.creatorAuth), cha = auth(b.challengerAuth);
+      if (!creator || !challenger || !creatorKey || !challengerKey || stake === undefined || validBefore === undefined || !salt || !ca || !cha) return bad("start");
+      const terms = { creator, challenger, creatorKey, challengerKey, stake, validBefore, salt };
+      return { who: creator, call: { functionName: "startWithAuthorizations", args: [terms, ca, cha] } };
     }
     case "cancel": {
       const id = uint(b.id), deadline = uint(b.deadline), signature = sig(b.signature), who = addr(b.creator);
@@ -167,7 +180,7 @@ export function createFightRelay(o: RelayOptions): FightRelay {
     try {
       const r = await queue.run(() => o.chain.send(call));
       spent.push({ at: now(), wei: r.costWei });
-      return { ok: true, status: 200, tx: r.tx };
+      return { ok: true, status: 200, tx: r.tx, matchId: r.matchId === undefined ? undefined : r.matchId.toString() };
     } catch (e) {
       return { ok: false, status: 502, error: reason(e) };
     }
@@ -187,7 +200,10 @@ export function createFightRelay(o: RelayOptions): FightRelay {
       if (r.ok) {
         watched.set(p.who.toLowerCase(), now());
         const id = p.call.args[0];
-        if (typeof id === "bigint" && p.call.functionName !== "claimWithSignature") {
+        if (p.call.functionName === "startWithAuthorizations") {
+          const t = id as { creator: Address; challenger: Address };
+          watched.set(t.challenger.toLowerCase(), now());
+        } else if (typeof id === "bigint" && p.call.functionName !== "claimWithSignature") {
           // the other player of this match may be owed money by what just happened (a concession, a dispute)
           void o.chain.matchPlayers(id).then((ps) => ps.forEach((x) => watched.set(x.toLowerCase(), now()))).catch(() => {});
         }

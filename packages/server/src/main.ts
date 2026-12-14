@@ -14,6 +14,7 @@ import { createFight, fightFromEnv, FIGHT_PREFIX, type FightOptions } from "./fi
 import { createFightChain, type FightChain } from "./fightSettle.ts";
 import { createFightRelay } from "./fightRelay.ts";
 import { createFightLobby } from "./fightLobby.ts";
+import { createFightBoard, type FightBoard } from "./fightBoard.ts";
 import { createAa } from "./aa.ts";
 import { PasskeyRegistry } from "./passkeys.ts";
 import { EmailAuth, brevoMailer, type Mailer } from "./email.ts";
@@ -311,10 +312,20 @@ export async function startServer(cfg: ServerConfig) {
     if (found > 0) console.log(`Fight: ${found} proposed result(s) from before the restart will be finalized when their windows end`);
   }
   if (fightChain && fightRelay) void fightChain.treasury().then((t) => fightRelay?.watch(t)).catch(() => {});
-  const fight = cfg.fight ? createFight({ ...cfg.fight, relay: cfg.fight.relay ?? fightRelay, lobby: cfg.fight.lobby ?? (fightChain ? createFightLobby(fightChain.lobbyReader) : undefined), referee: cfg.fight.referee ?? referee, logDir: cfg.fight.logDir ?? join(cfg.dataDir, "fight-logs"), stakes: cfg.fight.stakes ?? fightChain }) : undefined;
+  const fightBoard: FightBoard | undefined =
+    fightChain && fightRelay
+      ? createFightBoard({
+          chain: { config: () => fightChain!.lobbyReader.config(), balance: (a) => fightChain!.lobbyReader.balance(a), verify: (a, t, s) => fightChain!.verifyTyped(a, t, s) },
+          relay: fightRelay,
+          file: join(cfg.dataDir, "fight-board.json"),
+          log: (l) => console.log(l),
+        })
+      : undefined;
+  const fight = cfg.fight ? createFight({ ...cfg.fight, board: cfg.fight.board ?? fightBoard, relay: cfg.fight.relay ?? fightRelay, lobby: cfg.fight.lobby ?? (fightChain ? createFightLobby(fightChain.lobbyReader) : undefined), referee: cfg.fight.referee ?? referee, logDir: cfg.fight.logDir ?? join(cfg.dataDir, "fight-logs"), stakes: cfg.fight.stakes ?? fightChain }) : undefined;
   const fightTimer = fightChain
     ? setInterval(() => {
         void fightChain!.finalizeDue().catch(() => {});
+        fightBoard?.tick();
         void fightRelay?.sweep().catch(() => {}); // sends winnings to the players' own wallets once their grace period is over
       }, 15_000)
     : undefined;
