@@ -54,6 +54,13 @@ if ($env:REFEREE_PK -like "*PUT_THE*") {
   exit 0
 }
 
+# Say plainly whether email sign-in codes will work (needs the Brevo key and a verified sender).
+$missing = @()
+if (-not $env:BREVO_API_KEY) { $missing += "BREVO_API_KEY" }
+if (-not $env:EMAIL_FROM) { $missing += "EMAIL_FROM" }
+if ($missing.Count -eq 0) { Write-Host "Email sign-in: ON (sending from $env:EMAIL_FROM)" -ForegroundColor Green }
+else { Write-Host ("Email sign-in: OFF. Not set in live.env.ps1 (or still has a # in front): " + ($missing -join ", ")) -ForegroundColor Yellow }
+
 $env:FIGHT_DIR = $gameDir
 $env:FIGHT_REF = $refDir
 Set-Location $repo
