@@ -63,7 +63,7 @@ if (-not (Test-Path (Join-Path $repo "node_modules"))) { npm install }
 $webRepo = Join-Path $projects "playpot-gg-frontend"
 if (Test-Path (Join-Path $webRepo "package.json")) {
   Push-Location $webRepo
-  if (-not (Test-Path "node_modules")) { npm install }
+  npm install  # quick when nothing changed; picks up any package the app gained since the last pull
   npm run build
   if ($LASTEXITCODE -ne 0) { Pop-Location; throw "The web app did not build. Fix the error above, then run this again." }
   Pop-Location
