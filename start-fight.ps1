@@ -58,6 +58,17 @@ $env:FIGHT_DIR = $gameDir
 $env:FIGHT_REF = $refDir
 Set-Location $repo
 if (-not (Test-Path (Join-Path $repo "node_modules"))) { npm install }
+# The new web app (playpot-gg-frontend, next to this folder) is built and served by this same server, so http://localhost:8787
+# and https://app.playpot.gg both show it. Skipped when that folder is not there: then the old client in packages/web is served.
+$webRepo = Join-Path $projects "playpot-gg-frontend"
+if (Test-Path (Join-Path $webRepo "package.json")) {
+  Push-Location $webRepo
+  if (-not (Test-Path "node_modules")) { npm install }
+  npm run build
+  if ($LASTEXITCODE -ne 0) { Pop-Location; throw "The web app did not build. Fix the error above, then run this again." }
+  Pop-Location
+  $env:WEB_DIR = Join-Path $webRepo "dist"
+}
 Write-Host ""
 Write-Host "Starting PlayPot with the Fight game. Look for the Fight card in the lobby."
 npm run live

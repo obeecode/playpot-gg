@@ -44,7 +44,7 @@ if (existing) {
     port: PORT,
     dataDir: process.env.DATA_DIR ?? "data",
     resultWaitMs: Number(process.env.RESULT_WAIT_MS ?? 15000),
-    webDir: "packages/web/dist",
+    webDir: process.env.WEB_DIR ?? "packages/web/dist",
     fight: fightEnv.options,
     bundlerUrl: process.env.BUNDLER_URL, // switches passkey wallets on
     paymasterUrl: process.env.PAYMASTER_URL, // also pays players' gas
@@ -110,7 +110,7 @@ if (existing) {
     port: PORT,
     dataDir: process.env.DATA_DIR ?? "data",
     resultWaitMs: Number(process.env.RESULT_WAIT_MS ?? 15000),
-    webDir: "packages/web/dist",
+    webDir: process.env.WEB_DIR ?? "packages/web/dist",
     fight: fightEnv.options,
     proxyRpc: true,
   });

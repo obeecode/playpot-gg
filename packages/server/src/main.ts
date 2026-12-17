@@ -248,6 +248,14 @@ export async function startServer(cfg: ServerConfig) {
     ".json": "application/json",
     ".png": "image/png",
     ".ico": "image/x-icon",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".woff2": "font/woff2",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".map": "application/json",
   };
   const serveStatic = (pathname: string, res: ServerResponse): boolean => {
     if (!cfg.webDir) return false;
@@ -332,6 +340,8 @@ export async function startServer(cfg: ServerConfig) {
   const http = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     cors(res);
     if (req.method === "OPTIONS") return void res.writeHead(204).end();
+    // The new front end (obeecode/playpot-gg-frontend) calls everything under /api; its dev server strips that prefix, so here it is stripped too.
+    if (req.url?.startsWith("/api/")) req.url = req.url.slice(4);
     const url = new URL(req.url ?? "/", "http://x");
     if (fight?.http(req, res, url.pathname, url.search)) return;
     const json = (code: number, body: unknown) => {
@@ -444,6 +454,7 @@ export async function startServer(cfg: ServerConfig) {
 
   const wss = new WebSocketServer({ noServer: true });
   http.on("upgrade", (req, socket, head) => {
+    if (req.url?.startsWith("/api/")) req.url = req.url.slice(4);
     if (fight?.upgrade(req, socket, head)) return;
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
   });
