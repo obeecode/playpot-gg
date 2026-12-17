@@ -19,7 +19,7 @@ import { createAa } from "./aa.ts";
 import { PasskeyRegistry } from "./passkeys.ts";
 import { EmailAuth, brevoMailer, type Mailer } from "./email.ts";
 import { Accounts } from "./accounts.ts";
-import { authRoute } from "./auth-http.ts";
+import { authRoute, accountOfRequest } from "./auth-http.ts";
 import type { JinxRoomOptions } from "./jinxRoom.ts";
 
 export interface ServerConfig {
@@ -332,7 +332,21 @@ export async function startServer(cfg: ServerConfig) {
           log: (l) => console.log(l),
         })
       : undefined;
-  const fight = cfg.fight ? createFight({ ...cfg.fight, board: cfg.fight.board ?? fightBoard, relay: cfg.fight.relay ?? fightRelay, lobby: cfg.fight.lobby ?? (fightChain ? createFightLobby(fightChain.lobbyReader) : undefined), referee: cfg.fight.referee ?? referee, logDir: cfg.fight.logDir ?? join(cfg.dataDir, "fight-logs"), stakes: cfg.fight.stakes ?? fightChain }) : undefined;
+  // Only PlayPot accounts can play: any request that would put money in must come from a logged-in account that owns the wallet.
+  // (Getting money out is never blocked: withdraw, cancel, concede, dispute and claim work for any wallet.)
+  const playGate = accounts
+    ? (req: IncomingMessage, wallets: string[]): string | undefined => {
+        const me = accountOfRequest(accounts, req);
+        if (!me) return "Log in to your PlayPot account to play.";
+        for (const w of wallets) {
+          const owner = accounts.accountOfWallet(w);
+          if (!owner) return "Link this wallet to your account first.";
+        }
+        if (wallets.length && !wallets.some((w) => accounts.accountOfWallet(w) === me.id)) return "That wallet belongs to another account.";
+        return undefined;
+      }
+    : undefined;
+  const fight = cfg.fight ? createFight({ ...cfg.fight, gate: cfg.fight.gate ?? playGate, board: cfg.fight.board ?? fightBoard, relay: cfg.fight.relay ?? fightRelay, lobby: cfg.fight.lobby ?? (fightChain ? createFightLobby(fightChain.lobbyReader) : undefined), referee: cfg.fight.referee ?? referee, logDir: cfg.fight.logDir ?? join(cfg.dataDir, "fight-logs"), stakes: cfg.fight.stakes ?? fightChain }) : undefined;
   const fightTimer = fightChain
     ? setInterval(() => {
         void fightChain!.finalizeDue().catch(() => {});
@@ -364,11 +378,11 @@ export async function startServer(cfg: ServerConfig) {
           jinx: jinxChain ? { escrow: jinxChain.escrow, token: jinxToken, limits: await jinxLimits() } : undefined,
           aa: { enabled: aa.enabled, sponsored: aa.sponsored },
           email: { enabled: !!email },
-          accounts: { enabled: !!accounts },
+          accounts: { enabled: !!accounts, required: !!accounts },
           fight: fight ? { path: FIGHT_PREFIX + "/", escrow: cfg.fightEscrow } : undefined,
         });
       }
-      if (url.pathname.startsWith("/auth/")) return void (await authRoute(accounts, req, res, url.pathname, () => readBody(req), clientIp(req)));
+      if (url.pathname.startsWith("/auth/")) return void (await authRoute(accounts, req, res, url.pathname, () => readBody(req), clientIp(req), fightChain ? (a, t, sg) => fightChain!.verifyTyped(a as Address, t as never, sg as Hex) : undefined));
       if (url.pathname.startsWith("/email/") || url.pathname === "/vault") {
         if (!email) return json(404, { error: "email sign-in is not switched on" });
         if (url.pathname === "/email/start" && req.method === "POST") {

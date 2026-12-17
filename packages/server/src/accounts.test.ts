@@ -114,3 +114,24 @@ test("accounts survive a restart, and no password or address is stored in clear"
   const file = readFileSync(join(s.dir, "accounts.jsonl"), "utf8");
   assert.ok(!file.includes("correct horse") && !file.includes("alice@example.com"));
 });
+
+test("a wallet links to one account only, an account holds a few, and links survive a restart", async () => {
+  const s = setup();
+  const a = await signUp(s, "alice", "alice@example.com");
+  await signUp(s, "bob", "bob@example.com");
+  const aid = s.acc.whoami(a.ok ? a.token : "")!.id;
+  const bid = s.acc.whoami((await s.acc.login("bob", "correct horse", "1.1.1.1")).ok ? ((await s.acc.login("bob", "correct horse", "1.1.1.1")) as { token: string }).token : "")!.id;
+  const w = (n: number) => "0x" + n.toString(16).padStart(40, "0");
+  assert.equal(s.acc.linkWallet(aid, w(1)), "ok");
+  assert.equal(s.acc.linkWallet(aid, w(1).toUpperCase().replace("0X", "0x")), "already");
+  assert.equal(s.acc.linkWallet(bid, w(1)), "taken");
+  assert.equal(s.acc.linkWallet(aid, w(2)), "ok");
+  assert.equal(s.acc.linkWallet(aid, w(3)), "ok");
+  assert.equal(s.acc.linkWallet(aid, w(4)), "full");
+  assert.equal(s.acc.linkWallet(aid, "nope"), "invalid");
+  assert.equal(s.acc.accountOfWallet(w(1)), aid);
+  assert.equal(s.acc.accountOfWallet(w(9)), undefined);
+  const again = s.remake();
+  assert.equal(again.accountOfWallet(w(1)), aid);
+  assert.deepEqual(again.walletsOf(aid), [w(1), w(2), w(3)]);
+});

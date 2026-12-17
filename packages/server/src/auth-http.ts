@@ -2,7 +2,21 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { SESSION_DAYS, type Accounts } from "./accounts.ts";
 
-export async function authRoute(accounts: Accounts | undefined, req: IncomingMessage, res: ServerResponse, pathname: string, readBody: () => Promise<string>, ip: string): Promise<void> {
+/** The typed message a wallet signs to prove it belongs to an account. */
+export const linkTyped = (username: string, wallet: string, issued: number) => ({
+  domain: { name: "PlayPot", version: "1" },
+  types: { LinkWallet: [{ name: "account", type: "string" }, { name: "wallet", type: "address" }, { name: "issued", type: "uint256" }] },
+  primaryType: "LinkWallet",
+  message: { account: username, wallet, issued: BigInt(issued) },
+});
+export type VerifyWallet = (address: string, typed: ReturnType<typeof linkTyped>, signature: string) => Promise<boolean>;
+
+/** The account a request is logged in as (from its cookie), if any. */
+export function accountOfRequest(accounts: Accounts | undefined, req: IncomingMessage): { id: string; username: string } | undefined {
+  return accounts?.whoami(/(?:^|; )pp_auth=([^;]+)/.exec(String(req.headers.cookie ?? ""))?.[1]);
+}
+
+export async function authRoute(accounts: Accounts | undefined, req: IncomingMessage, res: ServerResponse, pathname: string, readBody: () => Promise<string>, ip: string, verify?: VerifyWallet, now: () => number = Date.now): Promise<void> {
   const json = (code: number, body: unknown) => {
     res.writeHead(code, { "content-type": "application/json" });
     res.end(JSON.stringify(body));
@@ -19,7 +33,7 @@ export async function authRoute(accounts: Accounts | undefined, req: IncomingMes
     const cookieOf = () => /(?:^|; )pp_auth=([^;]+)/.exec(String(req.headers.cookie ?? ""))?.[1];
     if (url.pathname === "/auth/me" && req.method === "GET") {
       const w = accounts.whoami(cookieOf());
-      return json(200, w ? { username: w.username } : { username: null });
+      return json(200, w ? { username: w.username, wallets: accounts.walletsOf(w.id) } : { username: null, wallets: [] });
     }
     if (url.pathname === "/auth/logout" && req.method === "POST") {
       setCookie("", 0);
@@ -28,6 +42,25 @@ export async function authRoute(accounts: Accounts | undefined, req: IncomingMes
     if (req.method !== "POST") return json(405, { error: "use POST" });
     const body = JSON.parse(await readBody()) as Record<string, unknown>;
     const signedIn = (r: { ok: true; token: string; username: string }) => { setCookie(r.token, SESSION_DAYS * 86400); return json(200, { username: r.username }); };
+    if (url.pathname === "/auth/wallet") {
+      const w = accountOfRequest(accounts, req);
+      if (!w) return json(401, { error: "Log in first." });
+      if (!verify) return json(503, { error: "Wallets cannot be linked right now." });
+      const address = typeof body.address === "string" ? body.address : "";
+      const issued = Number(body.issued);
+      const signature = typeof body.signature === "string" ? body.signature : "";
+      if (!/^0x[0-9a-fA-F]{40}$/.test(address) || !Number.isInteger(issued) || !/^0x[0-9a-fA-F]+$/.test(signature) || signature.length > 4000) return json(400, { error: "Bad wallet details." });
+      const t = Math.floor(now() / 1000);
+      if (issued > t + 60 || t - issued > 600) return json(400, { error: "That signature is too old. Try again." });
+      let proven = false;
+      try { proven = await verify(address, linkTyped(w.username, address, issued), signature); } catch { proven = false; }
+      if (!proven) return json(401, { error: "The wallet signature did not check out." });
+      const r = accounts.linkWallet(w.id, address);
+      if (r === "taken") return json(409, { error: "That wallet is already linked to another PlayPot account." });
+      if (r === "full") return json(409, { error: "This account already has the most wallets it can link." });
+      if (r === "invalid") return json(400, { error: "Bad wallet details." });
+      return json(200, { username: w.username, wallets: accounts.walletsOf(w.id) });
+    }
     if (url.pathname === "/auth/signup") {
       const r = await accounts.signupStart(body.username, body.email, body.password, ip);
       if (r === "sent") return json(200, { ok: true });

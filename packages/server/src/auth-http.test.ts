@@ -38,8 +38,8 @@ test("sign up by emailed code sets an HttpOnly cookie that /auth/me understands,
   assert.match(sc, /HttpOnly/);
   assert.match(sc, /SameSite=Lax/);
   const cookie = sc.split(";")[0];
-  assert.deepEqual(await (await fetch(t.base + "/auth/me", { headers: { cookie } })).json(), { username: "alice" });
-  assert.deepEqual(await (await fetch(t.base + "/auth/me")).json(), { username: null });
+  assert.deepEqual(await (await fetch(t.base + "/auth/me", { headers: { cookie } })).json(), { username: "alice", wallets: [] });
+  assert.deepEqual(await (await fetch(t.base + "/auth/me")).json(), { username: null, wallets: [] });
   const out = await t.post("/auth/logout", {});
   assert.match(out.headers.get("set-cookie") ?? "", /Max-Age=0/);
   t.srv.closeAllConnections(); t.srv.close();
@@ -74,3 +74,45 @@ test("login errors do not say whether the account exists, and garbage input is a
   assert.equal(g.status, 400);
   t.srv.closeAllConnections(); t.srv.close();
 });
+
+test("linking a wallet needs a login, a good signature and a fresh timestamp; a wallet cannot be linked twice", async () => {
+  const t = await boot2();
+  const A = "0x00000000000000000000000000000000000000a1";
+  const nowS = Math.floor(Date.now() / 1000);
+  const noLogin = await t.post("/auth/wallet", { address: A, issued: nowS, signature: "0xab" });
+  assert.equal(noLogin.status, 401);
+  const cookie = await t.signup("carol", "carol@example.com");
+  const bad = await t.post("/auth/wallet", { address: A, issued: nowS, signature: "0xbad0" }, cookie);
+  assert.equal(bad.status, 401, "a signature the wallet did not make");
+  const old = await t.post("/auth/wallet", { address: A, issued: nowS - 3600, signature: "0xcafe" }, cookie);
+  assert.equal(old.status, 400, "too old");
+  const ok = await t.post("/auth/wallet", { address: A, issued: nowS, signature: "0xcafe" }, cookie);
+  assert.equal(ok.status, 200);
+  assert.deepEqual(((await ok.json()) as { wallets: string[] }).wallets, [A.toLowerCase()]);
+  assert.deepEqual(((await (await fetch(t.base + "/auth/me", { headers: { cookie } })).json()) as { wallets: string[] }).wallets, [A.toLowerCase()]);
+  const other = await t.signup("dave", "dave@example.com");
+  assert.equal((await t.post("/auth/wallet", { address: A, issued: nowS, signature: "0xcafe" }, other)).status, 409, "already linked to carol");
+  t.srv.closeAllConnections(); t.srv.close();
+});
+
+async function boot2() {
+  const sent: string[] = [];
+  const dir = mkdtempSync(join(tmpdir(), "playpot-authwallet-"));
+  const email = new EmailAuth({ dataDir: dir, mailer: { sendCode: async (_t, c) => void sent.push(c) } });
+  const accounts = new Accounts({ dataDir: dir, email });
+  const verify = async (_a: string, _t: unknown, sig: string) => sig === "0xcafe";
+  const srv = createServer((req, res) => {
+    let b = "";
+    req.on("data", (d) => (b += d));
+    req.on("end", () => void authRoute(accounts, req, res, new URL(req.url ?? "/", "http://x").pathname, async () => b, "9.9.9.9", verify));
+  });
+  await new Promise<void>((r) => srv.listen(0, r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const post = (p: string, body: unknown, cookie = "") => fetch(base + p, { method: "POST", body: JSON.stringify(body), headers: { cookie } });
+  const signup = async (u: string, e: string) => {
+    await post("/auth/signup", { username: u, email: e, password: "correct horse" });
+    const r = await post("/auth/signup/verify", { email: e, code: sent[sent.length - 1] });
+    return (r.headers.get("set-cookie") ?? "").split(";")[0];
+  };
+  return { srv, base, post, signup };
+}

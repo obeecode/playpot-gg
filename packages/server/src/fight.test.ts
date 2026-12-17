@@ -253,3 +253,72 @@ describe("fight config", () => {
     assert.equal(checkFightFiles({ gameDir: join(root, "game"), refDir: join(root, "ref") }), undefined);
   });
 });
+
+describe("only accounts can put money in", () => {
+  const A = "0x00000000000000000000000000000000000000a1", B = "0x00000000000000000000000000000000000000b2";
+  const ok = { status: 200, body: { ok: true } };
+  const offerBody = (creator: string) => ({ action: "offer", creator, stake: "5000000", expiry: "9999999999", sessionKey: B, auth: { validAfter: "0", validBefore: "99999999999", signature: `0x${"ab".repeat(65)}` } });
+  const claimBody = { action: "claim", account: A, to: A, amount: "1", deadline: "9999999999", signature: `0x${"ab".repeat(65)}` };
+
+  async function boot() {
+    const calls: string[] = [];
+    const board = { offer: async () => (calls.push("offer"), ok), accept: async () => (calls.push("accept"), ok), start: async () => (calls.push("start"), ok), withdraw: async () => (calls.push("withdraw"), ok), list: async () => ({}), get: () => undefined, mine: () => [], matches: () => [], tick: () => {} };
+    const relay = { submit: async () => (calls.push("relay"), { ok: true as const, status: 200, tx: "0xabc" }), watch: () => {}, sweep: async () => [], spentTodayWei: () => 0n };
+    // the gate in the test: the request's x-user header says who is logged in; wallet a1 belongs to "u1", b2 to "u2"
+    const owner: Record<string, string> = { [A.toLowerCase()]: "u1", [B.toLowerCase()]: "u2" };
+    const gate = (req: import("node:http").IncomingMessage, wallets: string[]) => {
+      const me = String(req.headers["x-user"] ?? "");
+      if (!me) return "Log in to your PlayPot account to play.";
+      for (const w of wallets) if (!owner[w.toLowerCase()]) return "Link this wallet to your account first.";
+      if (wallets.length && !wallets.some((w) => owner[w.toLowerCase()] === me)) return "That wallet belongs to another account.";
+      return undefined;
+    };
+    const f2 = createFight({ gameDir: join(root, "game"), refDir: join(root, "ref"), keepAliveMs: 60_000, statsMs: 100, log: () => {}, board: board as never, relay: relay as never, gate });
+    const s2 = createServer((req, res) => { const u = new URL(req.url ?? "/", "http://x"); if (!f2.http(req, res, u.pathname, u.search)) { res.writeHead(404); res.end(); } });
+    await new Promise<void>((r) => s2.listen(0, "127.0.0.1", r));
+    const b2 = `127.0.0.1:${(s2.address() as { port: number }).port}`;
+    const post = (path: string, body: unknown, user = "") => fetch(`http://${b2}${FIGHT_PREFIX}${path}`, { method: "POST", body: JSON.stringify(body), headers: user ? { "x-user": user } : {} });
+    return { calls, post, close: async () => { f2.close(); await new Promise<void>((r) => s2.close(() => r())); } };
+  }
+
+  it("refuses offers, accepts and starts from anyone who is not logged in, and lets a logged-in owner through", async () => {
+    const t = await boot();
+    try {
+      for (const [path, body] of [["/board/offer", { creator: A }], ["/board/accept", { challenger: A }], ["/board/start", { player: A }]] as const) {
+        const r = await t.post(path, body);
+        assert.equal(r.status, 403, path);
+        assert.equal(((await r.json()) as { needsAccount: boolean }).needsAccount, true);
+        assert.equal((await t.post(path, body, "u2")).status, 403, `${path}: someone else's wallet`);
+        assert.equal((await t.post(path, body, "u1")).status, 200, `${path}: the owner`);
+      }
+      assert.deepEqual(t.calls, ["offer", "accept", "start"], "a refused request never reached the board");
+    } finally { await t.close(); }
+  });
+
+  it("refuses a wallet that is not linked to any account", async () => {
+    const t = await boot();
+    try {
+      const r = await t.post("/board/offer", { creator: "0x00000000000000000000000000000000000000c3" }, "u1");
+      assert.equal(r.status, 403);
+      assert.match(((await r.json()) as { error: string }).error, /Link this wallet/);
+    } finally { await t.close(); }
+  });
+
+  it("never blocks getting money out: withdraw and relay claim work without an account", async () => {
+    const t = await boot();
+    try {
+      assert.equal((await t.post("/board/withdraw", { id: "0x" })).status, 200);
+      assert.equal((await t.post("/relay", claimBody)).status, 200);
+      assert.deepEqual(t.calls, ["withdraw", "relay"]);
+    } finally { await t.close(); }
+  });
+
+  it("gates staking through the relay too", async () => {
+    const t = await boot();
+    try {
+      assert.equal((await t.post("/relay", offerBody(A))).status, 403);
+      assert.equal((await t.post("/relay", offerBody(A), "u2")).status, 403);
+      assert.equal((await t.post("/relay", offerBody(A), "u1")).status, 200);
+    } finally { await t.close(); }
+  });
+});

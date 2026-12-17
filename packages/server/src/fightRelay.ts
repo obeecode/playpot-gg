@@ -70,6 +70,19 @@ const auth = (v: unknown) => {
   return validAfter === undefined || validBefore === undefined || !signature ? undefined : { validAfter, validBefore, signature };
 };
 
+/** The wallets a relay request would put money in for (new stakes only). Taking money OUT (cancel, concede, dispute, claim) is never listed. */
+export function stakingWallets(body: unknown): Address[] {
+  const p = parseRelayRequest(body);
+  if ("error" in p) return [];
+  const f = p.call.functionName;
+  if (f === "createOfferWithAuthorization" || f === "challengeWithAuthorization") return [p.who];
+  if (f === "startWithAuthorizations") {
+    const t = p.call.args[0] as { creator: Address; challenger: Address };
+    return [t.creator, t.challenger];
+  }
+  return [];
+}
+
 /** Turns a request body into the contract call it asks for, and says whose action it is. Anything malformed is refused here. */
 export function parseRelayRequest(body: unknown): { call: RelayCall; who: Address } | { error: string } {
   const b = body as Json | null;

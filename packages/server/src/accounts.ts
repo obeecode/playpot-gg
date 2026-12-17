@@ -22,9 +22,14 @@ export interface Account {
   hash: string; // scrypt, "salt:hash" in hex
   ver: number; // bumps on every password change, which ends every other sign-in
   created: number;
+  /** Lower-case wallet addresses proven by signature. A wallet belongs to one account only. */
+  wallets?: string[];
 }
 
-type Line = { t: "new"; a: Account } | { t: "pw"; id: string; hash: string; ver: number };
+type Line = { t: "new"; a: Account } | { t: "pw"; id: string; hash: string; ver: number } | { t: "wallet"; id: string; address: string };
+
+/** How many wallets one account may link. */
+export const MAX_WALLETS = 3;
 
 export type SignupStart = "sent" | "bad-username" | "bad-email" | "weak-password" | "username-taken" | "email-taken" | "limited" | "failed";
 export type Signed = { ok: true; token: string; username: string } | { ok: false; reason: "wrong" | "locked" | "limited" };
@@ -54,6 +59,7 @@ export class Accounts {
   private byId = new Map<string, Account>();
   private byEk = new Map<string, string>();
   private byName = new Map<string, string>();
+  private byWallet = new Map<string, string>();
   private pending = new Map<string, { username: string; hash: string; expires: number }>();
   private fails = new Map<string, { n: number; until: number }>();
   private hits = new Map<string, number[]>();
@@ -74,6 +80,7 @@ export class Accounts {
         try {
           const l = JSON.parse(raw) as Line;
           if (l.t === "new") this.index(l.a);
+          else if (l.t === "wallet") this.attach(l.id, l.address);
           else {
             const a = this.byId.get(l.id);
             if (a) { a.hash = l.hash; a.ver = l.ver; }
@@ -89,6 +96,34 @@ export class Accounts {
     this.byId.set(a.id, a);
     this.byEk.set(a.ek, a.id);
     this.byName.set(a.username.toLowerCase(), a.id);
+  }
+  private attach(id: string, address: string) {
+    const a = this.byId.get(id);
+    if (!a) return;
+    a.wallets = [...(a.wallets ?? []), address];
+    this.byWallet.set(address, id);
+  }
+  /** The wallets linked to an account. */
+  walletsOf(id: string): string[] {
+    return [...(this.byId.get(id)?.wallets ?? [])];
+  }
+  /** Which account a wallet belongs to, if any. */
+  accountOfWallet(address: string): string | undefined {
+    return this.byWallet.get(address.toLowerCase());
+  }
+  /** Links a wallet the caller has already proven they control. One account per wallet, and a few wallets per account. */
+  linkWallet(id: string, addressRaw: string): "ok" | "already" | "taken" | "full" | "invalid" {
+    if (!/^0x[0-9a-fA-F]{40}$/.test(addressRaw)) return "invalid";
+    const address = addressRaw.toLowerCase();
+    const a = this.byId.get(id);
+    if (!a) return "invalid";
+    const owner = this.byWallet.get(address);
+    if (owner === id) return "already";
+    if (owner) return "taken";
+    if ((a.wallets?.length ?? 0) >= MAX_WALLETS) return "full";
+    this.attach(id, address);
+    this.save({ t: "wallet", id, address });
+    return "ok";
   }
   private save(l: Line) {
     appendFileSync(this.file, JSON.stringify(l) + "\n", { mode: 0o600 });

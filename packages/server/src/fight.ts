@@ -10,6 +10,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, extname, join, resolve, sep } from "node:path";
 import type { Duplex } from "node:stream";
 import type { Address, LocalAccount } from "viem";
+import { stakingWallets } from "./fightRelay.ts";
 import { WebSocketServer, type WebSocket } from "ws";
 import { FightLog, GUEST, HOST, recoverJoin, signVerdict, type FightLogFile, type FightReplay, type FightVerdict } from "./fightLog.ts";
 import { decideOutcome, matchOfRoom, stakedJoinOk, type FightOutcome, type FightStakes } from "./fightSettle.ts";
@@ -37,6 +38,8 @@ export interface FightOptions {
   replayTimeoutMs?: number;
   lobby?: FightLobby; // what the lobby page reads: GET /g/fight/lobby/config|offers|account|match
   relay?: FightRelay; // gasless staking: players sign, and POST /g/fight/relay submits for them (see fightRelay.ts)
+  /** Asked before any request that would put money in. Returns a message to refuse it, or nothing to allow it. */
+  gate?: (req: IncomingMessage, wallets: string[]) => string | undefined;
   board?: FightBoard; // free offers: GET /g/fight/board/offers|offer|mine, POST /g/fight/board/offer|accept|start|withdraw (see fightBoard.ts)
   stakes?: FightStakes; // rooms named for an on-chain match (see roomForMatch) need a join signed with that match's key, and their result is settled on the chain
 }
@@ -210,6 +213,12 @@ export function createFight(o: FightOptions) {
           return json(400, { error: "send JSON" });
         }
         const ip = String(req.headers["x-forwarded-for"] ?? req.socket.remoteAddress ?? "?").split(",")[0].trim();
+        if (o.gate && (what === "offer" || what === "accept" || what === "start")) {
+          const b = body as Record<string, unknown> | null;
+          const w = what === "offer" ? b?.creator : what === "accept" ? b?.challenger : b?.player;
+          const refused = o.gate(req, typeof w === "string" ? [w] : []);
+          if (refused) return json(403, { error: refused, needsAccount: true });
+        }
         act.call(board, body, ip).then(
           (r) => json(r.status, r.body),
           () => json(500, { error: "the board failed" }),
@@ -238,6 +247,11 @@ export function createFight(o: FightOptions) {
           return send(res, 400, '{"error":"send JSON"}', MIME[".json"]);
         }
         const ip = String(req.headers["x-forwarded-for"] ?? req.socket.remoteAddress ?? "?").split(",")[0].trim();
+        const staking = o.gate ? stakingWallets(body) : [];
+        if (o.gate && staking.length) {
+          const refused = o.gate(req, staking);
+          if (refused) return send(res, 403, JSON.stringify({ ok: false, error: refused, needsAccount: true }), MIME[".json"]);
+        }
         o.relay!.submit(body, ip).then(
           (r) => send(res, r.status, JSON.stringify(r.ok ? { ok: true, tx: r.tx } : { ok: false, error: r.error }), MIME[".json"]),
           () => send(res, 500, '{"error":"relay failed"}', MIME[".json"]),
