@@ -18,6 +18,8 @@ import { createFightBoard, type FightBoard } from "./fightBoard.ts";
 import { createAa } from "./aa.ts";
 import { PasskeyRegistry } from "./passkeys.ts";
 import { EmailAuth, brevoMailer, type Mailer } from "./email.ts";
+import { Accounts } from "./accounts.ts";
+import { authRoute } from "./auth-http.ts";
 import type { JinxRoomOptions } from "./jinxRoom.ts";
 
 export interface ServerConfig {
@@ -129,6 +131,7 @@ export async function startServer(cfg: ServerConfig) {
   const registrations = new Map<string, number>();
   const mailer = cfg.mailer ?? (cfg.brevoApiKey && cfg.emailFrom ? brevoMailer({ apiKey: cfg.brevoApiKey, fromEmail: cfg.emailFrom, fromName: cfg.emailFromName }) : undefined);
   const email = mailer ? new EmailAuth({ dataDir: cfg.dataDir, mailer }) : undefined;
+  const accounts = email ? new Accounts({ dataDir: cfg.dataDir, email }) : undefined;
   const bearer = (req: IncomingMessage) => /^Bearer ([0-9a-f]{64})$/.exec(String(req.headers.authorization ?? ""))?.[1];
   const clientIp = (req: IncomingMessage) => String(req.headers["cf-connecting-ip"] ?? String(req.headers["x-forwarded-for"] ?? "").split(",")[0] ?? "").trim() || (req.socket.remoteAddress ?? "?");
 
@@ -361,9 +364,11 @@ export async function startServer(cfg: ServerConfig) {
           jinx: jinxChain ? { escrow: jinxChain.escrow, token: jinxToken, limits: await jinxLimits() } : undefined,
           aa: { enabled: aa.enabled, sponsored: aa.sponsored },
           email: { enabled: !!email },
+          accounts: { enabled: !!accounts },
           fight: fight ? { path: FIGHT_PREFIX + "/", escrow: cfg.fightEscrow } : undefined,
         });
       }
+      if (url.pathname.startsWith("/auth/")) return void (await authRoute(accounts, req, res, url.pathname, () => readBody(req), clientIp(req)));
       if (url.pathname.startsWith("/email/") || url.pathname === "/vault") {
         if (!email) return json(404, { error: "email sign-in is not switched on" });
         if (url.pathname === "/email/start" && req.method === "POST") {

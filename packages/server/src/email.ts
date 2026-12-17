@@ -115,6 +115,10 @@ export class EmailAuth {
     }
   }
 
+  /** The keyed hash of an address, for other stores that must not hold the address itself. */
+  emailKey(emailRaw: string) {
+    return this.key(emailRaw.trim().toLowerCase());
+  }
   private key(email: string) {
     return createHmac("sha256", this.pepper).update(email).digest("hex");
   }
