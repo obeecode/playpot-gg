@@ -115,6 +115,10 @@ export interface FightChain extends FightStakes {
   verifyTyped(address: Address, typed: { domain: Record<string, unknown>; types: Record<string, unknown>; primaryType: string; message: Record<string, unknown> }, signature: Hex): Promise<boolean>;
   /** Read-only chain access for the lobby page (see fightLobby.ts). */
   lobbyReader: LobbyReader;
+  /** A player's live weekly play session on the escrow (null when none, or it has run out). */
+  sessionOf(owner: Address): Promise<{ key: Address; dailyCap: bigint; expiry: number; spentToday: bigint; pocket: Address } | null>;
+  /** The pocket address a player's permit must name for these session rules, and the token nonce the permit must use. */
+  pocketFor(owner: Address, key: Address, dailyCap: bigint, expiry: bigint): Promise<{ pocket: Address; permitNonce: bigint; maxSessionSec: number }>;
 }
 
 /** Reads matches from, and submits the referee's results to, a deployed FightEscrow. The relayer pays gas. */
@@ -170,7 +174,7 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
       const r = (await chain.pub.waitForTransactionReceipt({ hash: h })) as { status: string; gasUsed: bigint; effectiveGasPrice: bigint; l1Fee?: bigint; logs?: Array<{ address: string; topics: readonly string[] }> };
       if (r.status !== "success") throw new Error("the transaction reverted");
       let matchId: bigint | undefined;
-      if (call.functionName === "startWithAuthorizations") {
+      if (call.functionName === "startWithAuthorizations" || call.functionName === "startWithSessions") {
         const topic = toEventSelector("Challenged(uint256,address,address,address,address,uint256,address)");
         const l = r.logs?.find((x) => x.address.toLowerCase() === opts.escrow.toLowerCase() && x.topics[0] === topic);
         if (l) matchId = BigInt(l.topics[1]);
@@ -195,6 +199,7 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
     { type: "function", name: "name", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] },
     { type: "function", name: "balanceOf", stateMutability: "view", inputs: [{ type: "address" }], outputs: [{ type: "uint256" }] },
     { type: "function", name: "version", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] },
+    { type: "function", name: "nonces", stateMutability: "view", inputs: [{ type: "address" }], outputs: [{ type: "uint256" }] },
   ] as const;
   const lobbyReader: LobbyReader = {
     async config() {
@@ -253,6 +258,22 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
     chainId: chain.chainId,
     lobbyReader,
     relayChain: queuedRelay,
+    async sessionOf(owner) {
+      const r = (await esc("sessions", [owner])) as readonly [Address, bigint, bigint, Address];
+      const expiry = Number(r[2]);
+      if (r[0] === "0x0000000000000000000000000000000000000000" || expiry <= now()) return null;
+      const day = BigInt(Math.floor(now() / 86_400));
+      const spentToday = (await esc("spentOnDay", [owner, day])) as bigint;
+      return { key: r[0], dailyCap: r[1], expiry, spentToday, pocket: r[3] };
+    },
+    async pocketFor(owner, key, dailyCap, expiry) {
+      const [pocket, permitNonce, maxSession] = await Promise.all([
+        esc("pocketFor", [owner, key, dailyCap, expiry]) as Promise<Address>,
+        chain.pub.readContract({ address: tokenAddr, abi: tokenAbi, functionName: "nonces", args: [owner] }) as Promise<bigint>,
+        esc("MAX_SESSION") as Promise<bigint>,
+      ]);
+      return { pocket, permitNonce, maxSessionSec: Number(maxSession) };
+    },
     verifyTyped: (address, typed, signature) => chain.pub.verifyTypedData({ address, signature, ...typed } as never) as Promise<boolean>,
     treasury: async () => (await chain.pub.readContract({ address: opts.escrow, abi: fightEscrowAbi, functionName: "treasury" })) as Address,
     match: read,

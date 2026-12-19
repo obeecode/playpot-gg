@@ -29,6 +29,10 @@ interface Stored {
   validBefore?: number;
   creatorAuth?: Auth;
   challengerAuth?: Auth;
+  /** "session": both players have a live weekly session, so Start needs no wallet. "wallet": each signs a USDC payment. Set when accepted. */
+  mode?: "session" | "wallet";
+  creatorSess?: Hex; // each player's session key's signature on the start terms (session mode)
+  challengerSess?: Hex;
   matchId?: string;
   tx?: Hex;
   note?: string; // why the last attempt went back to open
@@ -36,11 +40,18 @@ interface Stored {
 }
 interface Auth { validAfter: string; validBefore: string; signature: Hex }
 
+/** A player's weekly play session as the chain has it. */
+export interface LiveSession { key: Address; dailyCap: bigint; expiry: number; spentToday: bigint }
+
 /** What the board needs from the chain. The real one wraps viem; tests inject a fake. */
 export interface BoardChain {
   config(): Promise<LobbyConfig>;
   balance(a: Address): Promise<bigint>;
   /** Checks a typed-data signature, including contract wallets (ERC-1271). */
+  /** What a permit for a new weekly session must name (the pocket address and the token nonce). */
+  pocketFor?(owner: Address, key: Address, dailyCap: bigint, expiry: bigint): Promise<{ pocket: Address; permitNonce: bigint; maxSessionSec: number }>;
+  /** The player's live weekly session on the escrow, or null. Optional: without it every start uses a USDC payment signature. */
+  session?(owner: Address): Promise<LiveSession | null>;
   verify(address: Address, typed: { domain: Record<string, unknown>; types: Record<string, unknown>; primaryType: string; message: Record<string, unknown> }, signature: Hex): Promise<boolean>;
 }
 
@@ -92,6 +103,20 @@ export const BOARD_SESSION_TYPES = {
   ],
 } as const;
 export const MAX_SESSION_SEC = 25 * 3600;
+/** What a player's session key signs to start a match: the same terms as the payment path, under the escrow's own domain (FightEscrow.startSessionDigest). */
+export const START_SESSION_TYPES = {
+  PlayPotFightStartBySession: [
+    { name: "escrow", type: "address" },
+    { name: "creator", type: "address" },
+    { name: "challenger", type: "address" },
+    { name: "stake", type: "uint256" },
+    { name: "creatorKey", type: "address" },
+    { name: "challengerKey", type: "address" },
+    { name: "validBefore", type: "uint64" },
+    { name: "salt", type: "bytes32" },
+  ],
+} as const;
+export const escrowDomain = (chainId: number, escrow: Address) => ({ name: "PlayPotFight", version: "1", chainId, verifyingContract: escrow });
 export const boardDomain = (chainId: number, escrow: Address) => ({ name: "PlayPot Fight Board", version: "1", chainId, verifyingContract: escrow });
 
 export const START_INTENT_TYPEHASH = keccak256(
@@ -141,6 +166,10 @@ export interface FightBoard {
   mine(addr: string): Record<string, unknown>[];
   /** Matches this address has played or is playing (newest first), for the My Matches page and the reconnect prompt. */
   matches(addr: string, limit?: number): Record<string, unknown>[];
+  /** A player's weekly play session, as the chain has it. */
+  sessionStatus(owner: string): Promise<Res>;
+  /** The pocket address a new weekly session's permit must name, with the token nonce to sign it with. */
+  pocket(q: { owner?: string | null; key?: string | null; dailyCap?: string | null; expiry?: string | null }): Promise<Res>;
   /** Expires old offers and reopens acceptances nobody started. Called on reads, and from a timer. */
   tick(): void;
 }
@@ -179,7 +208,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
 
   const reopen = (s: Stored, note: string) => {
     s.status = "open";
-    for (const k of ["challenger", "challengerKey", "acceptSalt", "acceptSig", "acceptedAt", "validBefore", "creatorAuth", "challengerAuth"] as const) delete s[k];
+    for (const k of ["challenger", "challengerKey", "acceptSalt", "acceptSig", "acceptedAt", "validBefore", "creatorAuth", "challengerAuth", "mode", "creatorSess", "challengerSess"] as const) delete s[k];
     s.note = note;
   };
 
@@ -214,8 +243,9 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       challengerKey: s.challengerKey,
       startBy: s.validBefore,
       terms: terms && { ...terms, stake: terms.stake.toString(), validBefore: terms.validBefore.toString() },
-      creatorReady: !!s.creatorAuth,
-      challengerReady: !!s.challengerAuth,
+      mode: s.mode,
+      creatorReady: !!(s.creatorAuth || s.creatorSess),
+      challengerReady: !!(s.challengerAuth || s.challengerSess),
       matchId: s.matchId,
       tx: s.tx,
       note: s.note,
@@ -240,11 +270,30 @@ export function createFightBoard(o: BoardOptions): FightBoard {
 
   // wallet-signed session authorizations already checked (a contract wallet costs a chain call each time), by hash, with their expiry
   const sessions = new Map<string, number>();
+  // a player's on-chain weekly session, looked up at most every 20 seconds
+  const sessionCache = new Map<string, { at: number; v: LiveSession | null }>();
+  const liveSession = async (owner: Address): Promise<LiveSession | null> => {
+    if (!o.chain.session) return null;
+    const hit = sessionCache.get(owner);
+    if (hit && now() - hit.at < 20) return hit.v;
+    const v = await o.chain.session(owner);
+    const live = v && v.expiry > now() + 15 ? v : null;
+    if (sessionCache.size > 2000) sessionCache.clear();
+    sessionCache.set(owner, { at: now(), v: live });
+    return live;
+  };
+  /** Can this player's weekly session pay this stake today? */
+  const canPay = (v: LiveSession | null, stake: bigint) => !!v && v.spentToday + stake <= v.dailyCap;
   type Typed = { domain: Record<string, unknown>; types: Record<string, unknown>; primaryType: string; message: Record<string, unknown> };
   /** Checks that `actor` signed `typed`: with their own wallet, or with a browser key their wallet authorized. Returns the refusal, or undefined when fine. */
   const authorize = async (actor: Address, typed: Typed, sig: Hex, rawSession: unknown, cfg: LobbyConfig): Promise<Res | undefined> => {
     try {
-      if (rawSession === undefined || rawSession === null) return (await o.chain.verify(actor, typed, sig)) ? undefined : fail(422, "that signature does not match");
+      if (rawSession === undefined || rawSession === null) {
+        // signed by the player's weekly session key (no wallet), or else by the wallet itself
+        const live = await liveSession(actor);
+        if (live && (await o.chain.verify(live.key, typed, sig))) return undefined;
+        return (await o.chain.verify(actor, typed, sig)) ? undefined : fail(422, "that signature does not match");
+      }
       const r = rawSession as Record<string, unknown>;
       const owner = addr(r.owner), key = addr(r.key), expiry = num(r.expiry), auth = hex(r.signature);
       if (!owner || !key || expiry === undefined || !auth) return fail(400, "bad session");
@@ -264,6 +313,40 @@ export function createFightBoard(o: BoardOptions): FightBoard {
     } catch {
       return fail(502, "the chain did not answer: try again");
     }
+  };
+
+  /** Both players have signed (payments, or weekly-session start signatures): one relayer transaction takes both stakes and starts the match. */
+  const launch = async (s: Stored, terms: StartTerms, ip: string): Promise<Res> => {
+    if (s.starting) return ok(view(s));
+    s.starting = true;
+    const bySession = s.mode === "session" && !!s.creatorSess && !!s.challengerSess;
+    try {
+      const r = await o.relay.submit(
+        {
+          action: "start",
+          terms: { ...terms, stake: terms.stake.toString(), validBefore: terms.validBefore.toString() },
+          ...(bySession ? { sessionSigs: { creator: s.creatorSess, challenger: s.challengerSess } } : { creatorAuth: s.creatorAuth, challengerAuth: s.challengerAuth }),
+        },
+        ip,
+      );
+      if (r.ok) {
+        s.status = "started";
+        s.tx = r.tx;
+        s.matchId = r.matchId;
+        log(`board: ${s.id} started as match ${r.matchId}: ${r.tx}`);
+      } else {
+        // a stake that cannot be taken (balance spent, limit reached, authorization used elsewhere) or a busy network: both must sign again
+        s.creatorAuth = s.challengerAuth = undefined;
+        s.creatorSess = s.challengerSess = undefined;
+        sessionCache.clear();
+        s.note = r.status === 422 ? `the payment could not be taken: ${r.error}` : `the network was busy: ${r.error}`;
+        log(`board: ${s.id} start refused: ${r.error}`);
+      }
+    } finally {
+      s.starting = false;
+      save();
+    }
+    return ok(view(s));
   };
 
   return {
@@ -321,7 +404,15 @@ export function createFightBoard(o: BoardOptions): FightBoard {
         return fail(502, "the chain did not answer: try again");
       }
       if (s.status !== "open") return fail(409, "someone else just accepted this offer"); // re-check after the awaits
+      let mode: "session" | "wallet" = "wallet";
+      try {
+        const [a, c] = await Promise.all([liveSession(s.creator), liveSession(challenger)]);
+        if (canPay(a, BigInt(s.stake)) && canPay(c, BigInt(s.stake))) mode = "session";
+      } catch {
+        // the chain did not answer: each player can still start with a wallet signature
+      }
       s.status = "accepted";
+      s.mode = mode;
       s.challenger = challenger;
       s.challengerKey = sessionKey;
       s.acceptSalt = salt;
@@ -337,7 +428,8 @@ export function createFightBoard(o: BoardOptions): FightBoard {
     async start(body, ip) {
       const b = body as Record<string, unknown> | null;
       if (!b || typeof b !== "object") return fail(400, "send a JSON object");
-      const offerId = hex(b.id, 32), player = addr(b.player), validAfter = num(b.validAfter), signature = hex(b.signature);
+      const offerId = hex(b.id, 32), player = addr(b.player), sessionSig = hex(b.sessionSig);
+      const validAfter = sessionSig ? 0n : num(b.validAfter), signature = sessionSig ?? hex(b.signature);
       if (!offerId || !player || validAfter === undefined || !signature) return fail(400, "bad start");
       const slow = throttle(ip, player);
       if (slow) return slow;
@@ -352,6 +444,30 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       if (!isCreator && !isChallenger) return fail(403, "you are not a player in this offer");
       if (validAfter !== 0n) return fail(422, "bad authorization");
       const cfg = await o.chain.config();
+      if (sessionSig) {
+        // start with the weekly session key: no wallet involved
+        try {
+          const [a, c] = await Promise.all([liveSession(s.creator), liveSession(s.challenger!)]);
+          if (!canPay(a, terms.stake) || !canPay(c, terms.stake)) {
+            s.mode = "wallet";
+            save();
+            return fail(409, "a weekly play session has ended or reached its daily limit: start with your wallet instead");
+          }
+          const mine = isCreator ? a : c;
+          const typed = { domain: escrowDomain(cfg.chainId, cfg.escrow), types: START_SESSION_TYPES, primaryType: "PlayPotFightStartBySession", message: { escrow: cfg.escrow, ...terms } };
+          if (!(await o.chain.verify(mine!.key, typed, sessionSig))) return fail(422, "that start signature does not match these terms");
+        } catch {
+          return fail(502, "the chain did not answer: try again");
+        }
+        if (s.status !== "accepted") return fail(409, "this offer changed: refresh");
+        s.mode = "session";
+        if (isCreator) s.creatorSess = sessionSig;
+        else s.challengerSess = sessionSig;
+        save();
+        if (!(s.creatorSess && s.challengerSess)) return ok(view(s));
+        return launch(s, terms, ip);
+      }
+      if (s.mode === "session") return fail(409, "this match starts with your weekly play session: refresh and try again");
       const message = { from: player, to: cfg.escrow, value: terms.stake, validAfter, validBefore: terms.validBefore, nonce: startNonce(cfg.escrow, terms) };
       try {
         const good = await o.chain.verify(
@@ -369,39 +485,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       else s.challengerAuth = auth;
       save();
       if (!(s.creatorAuth && s.challengerAuth)) return ok(view(s));
-      if (s.starting) return ok(view(s));
-      s.starting = true;
-      try {
-        const r = await o.relay.submit(
-          {
-            action: "start",
-            terms: { ...terms, stake: terms.stake.toString(), validBefore: terms.validBefore.toString() },
-            creatorAuth: s.creatorAuth,
-            challengerAuth: s.challengerAuth,
-          },
-          ip,
-        );
-        if (r.ok) {
-          s.status = "started";
-          s.tx = r.tx;
-          s.matchId = r.matchId;
-          log(`board: ${offerId} started as match ${r.matchId}: ${r.tx}`);
-        } else if (r.status === 422) {
-          // a payment that cannot be taken (balance spent, authorization used elsewhere): both must sign again
-          s.creatorAuth = undefined;
-          s.challengerAuth = undefined;
-          s.note = `the payment could not be taken: ${r.error}`;
-          log(`board: ${offerId} start refused: ${r.error}`);
-        } else {
-          s.note = `the network was busy: ${r.error}`;
-          s.creatorAuth = undefined;
-          s.challengerAuth = undefined;
-        }
-      } finally {
-        s.starting = false;
-        save();
-      }
-      return ok(view(s));
+      return launch(s, terms, ip);
     },
 
     async withdraw(body, ip) {
@@ -426,6 +510,33 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       return ok(view(s));
     },
 
+    async sessionStatus(owner) {
+      const a = addr(owner);
+      if (!a) return fail(400, "bad address");
+      if (!o.chain.session) return ok({ active: false, supported: false });
+      try {
+        sessionCache.delete(a);
+        const v = await o.chain.session(a);
+        if (!v || v.expiry <= now()) return ok({ active: false, supported: true });
+        return ok({ active: true, supported: true, key: v.key, dailyCap: v.dailyCap.toString(), expiry: v.expiry, spentToday: v.spentToday.toString() });
+      } catch {
+        return fail(502, "the chain did not answer: try again");
+      }
+    },
+    async pocket(q) {
+      const owner = addr(q.owner), key = addr(q.key), dailyCap = num(q.dailyCap), expiry = num(q.expiry);
+      if (!owner || !key || dailyCap === undefined || expiry === undefined) return fail(400, "bad session");
+      if (!o.chain.pocketFor) return fail(404, "weekly sessions are not available");
+      const cfg = await o.chain.config();
+      if (dailyCap < cfg.minStake) return fail(422, "the daily limit must be at least the smallest stake");
+      try {
+        const r = await o.chain.pocketFor(owner, key, dailyCap, expiry);
+        if (expiry <= BigInt(now()) || expiry > BigInt(now() + r.maxSessionSec - 60)) return fail(422, "a session must end within a week");
+        return ok({ pocket: r.pocket, permitNonce: r.permitNonce.toString(), token: cfg.token, tokenDomain: cfg.tokenDomain, chainId: cfg.chainId });
+      } catch {
+        return fail(502, "the chain did not answer: try again");
+      }
+    },
     async list() {
       tick();
       const open = [...offers.values()].filter((s) => s.status === "open").sort((a, b) => b.createdAt - a.createdAt);

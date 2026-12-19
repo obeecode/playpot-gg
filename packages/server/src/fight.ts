@@ -191,6 +191,8 @@ export function createFight(o: FightOptions) {
           const v = board.get(q.get("id") ?? "");
           json(v ? 200 : 404, v ?? { error: "not found" });
         } else if (what === "mine") json(200, { offers: board.mine(q.get("addr") ?? "") });
+        else if (what === "session") board.sessionStatus(q.get("owner") ?? "").then((r) => json(r.status, r.body), () => json(500, { error: "the board failed" }));
+        else if (what === "pocket") board.pocket({ owner: q.get("owner"), key: q.get("key"), dailyCap: q.get("dailyCap"), expiry: q.get("expiry") }).then((r) => json(r.status, r.body), () => json(500, { error: "the board failed" }));
         else if (what === "matches") json(200, { matches: board.matches(q.get("addr") ?? "", Number(q.get("limit") ?? 50)) });
         else json(404, { error: "not found" });
         return true;

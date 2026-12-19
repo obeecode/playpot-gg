@@ -21,6 +21,7 @@
     "live": "node scripts/live.ts",
     "hash:web": "node scripts/hash-dist.ts packages/web/dist",
     "verify:site": "node scripts/verify-site.ts",
+    "e2e:session": "node scripts/e2e-session.ts",
     "test:verify": "node --test scripts/verify-site.test.ts",
     "test:server": "npm test -w @playpot/server",
     "test:web": "npm test -w @playpot/web",

@@ -326,7 +326,7 @@ export async function startServer(cfg: ServerConfig) {
   const fightBoard: FightBoard | undefined =
     fightChain && fightRelay
       ? createFightBoard({
-          chain: { config: () => fightChain!.lobbyReader.config(), balance: (a) => fightChain!.lobbyReader.balance(a), verify: (a, t, s) => fightChain!.verifyTyped(a, t, s) },
+          chain: { config: () => fightChain!.lobbyReader.config(), balance: (a) => fightChain!.lobbyReader.balance(a), verify: (a, t, s) => fightChain!.verifyTyped(a, t, s), session: (a) => fightChain!.sessionOf(a), pocketFor: (a, k, c, e) => fightChain!.pocketFor(a, k, c, e) },
           relay: fightRelay,
           file: join(cfg.dataDir, "fight-board.json"),
           log: (l) => console.log(l),

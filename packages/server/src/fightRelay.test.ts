@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { getAddress, type Address, type Hex } from "viem";
-import { createFightRelay, parseRelayRequest, TxQueue, type RelayCall, type RelayChain } from "./fightRelay.ts";
+import { createFightRelay, parseRelayRequest, stakingWallets, TxQueue, type RelayCall, type RelayChain } from "./fightRelay.ts";
 
 const A = getAddress("0x00000000000000000000000000000000000000a1");
 const B = getAddress("0x00000000000000000000000000000000000000b2");
@@ -187,5 +187,28 @@ describe("relay start", () => {
     for (const b of [{ ...START, terms: undefined }, { ...START, creatorAuth: undefined }, { ...START, terms: { ...TERMS, salt: "0x12" } }]) {
       assert.ok("error" in parseRelayRequest(b));
     }
+  });
+});
+
+describe("relay weekly sessions", () => {
+  const A = "0x00000000000000000000000000000000000000a1";
+  const K = "0x00000000000000000000000000000000000000b2";
+  const sigHex = "0x" + "11".repeat(65);
+  it("turns openSession and endSession into the contract calls, and names who they are for", () => {
+    const open = parseRelayRequest({ action: "openSession", owner: A, key: K, dailyCap: "200000000", expiry: "1900000000", permitValue: "1400000000", permitSig: sigHex });
+    assert.ok(!("error" in open) && open.call.functionName === "openSession" && open.who.toLowerCase() === A);
+    const end = parseRelayRequest({ action: "endSession", owner: A, signature: sigHex });
+    assert.ok(!("error" in end) && end.call.functionName === "endSession");
+    assert.equal("error" in parseRelayRequest({ action: "openSession", owner: A, key: K }), true);
+  });
+  it("opening a session counts as staking for the accounts-only gate, ending one does not", () => {
+    assert.equal(stakingWallets({ action: "openSession", owner: A, key: K, dailyCap: "1", expiry: "1", permitValue: "1", permitSig: sigHex }).length, 1);
+    assert.equal(stakingWallets({ action: "endSession", owner: A, signature: sigHex }).length, 0);
+  });
+  it("starts with session signatures when given them", () => {
+    const t = { creator: A, challenger: K, creatorKey: "0x00000000000000000000000000000000000000c3", challengerKey: "0x00000000000000000000000000000000000000d4", stake: "20000000", validBefore: "1900000000", salt: "0x" + "22".repeat(32) };
+    const p = parseRelayRequest({ action: "start", terms: t, sessionSigs: { creator: sigHex, challenger: sigHex } });
+    assert.ok(!("error" in p) && p.call.functionName === "startWithSessions");
+    assert.equal(stakingWallets({ action: "start", terms: t, sessionSigs: { creator: sigHex, challenger: sigHex } }).length, 2);
   });
 });

@@ -76,7 +76,8 @@ export function stakingWallets(body: unknown): Address[] {
   if ("error" in p) return [];
   const f = p.call.functionName;
   if (f === "createOfferWithAuthorization" || f === "challengeWithAuthorization") return [p.who];
-  if (f === "startWithAuthorizations") {
+  if (f === "openSession") return [p.who];
+  if (f === "startWithAuthorizations" || f === "startWithSessions") {
     const t = p.call.args[0] as { creator: Address; challenger: Address };
     return [t.creator, t.challenger];
   }
@@ -105,10 +106,28 @@ export function parseRelayRequest(body: unknown): { call: RelayCall; who: Addres
       const creator = addr(t.creator), challenger = addr(t.challenger), creatorKey = addr(t.creatorKey), challengerKey = addr(t.challengerKey);
       const stake = uint(t.stake), validBefore = uint(t.validBefore, 2n ** 64n - 1n);
       const salt = typeof t.salt === "string" && /^0x[0-9a-fA-F]{64}$/.test(t.salt) ? (t.salt as Hex) : undefined;
+      const terms0 = { creator, challenger, creatorKey, challengerKey, stake, validBefore, salt };
+      const ss = b.sessionSigs as Json | undefined;
+      if (ss && typeof ss === "object") {
+        // both players start with their weekly session keys instead of a payment signature each
+        const cs = sig(ss.creator), chs = sig(ss.challenger);
+        if (!creator || !challenger || !creatorKey || !challengerKey || stake === undefined || validBefore === undefined || !salt || !cs || !chs) return bad("start");
+        return { who: creator, call: { functionName: "startWithSessions", args: [terms0, cs, chs] } };
+      }
       const ca = auth(b.creatorAuth), cha = auth(b.challengerAuth);
       if (!creator || !challenger || !creatorKey || !challengerKey || stake === undefined || validBefore === undefined || !salt || !ca || !cha) return bad("start");
       const terms = { creator, challenger, creatorKey, challengerKey, stake, validBefore, salt };
       return { who: creator, call: { functionName: "startWithAuthorizations", args: [terms, ca, cha] } };
+    }
+    case "openSession": {
+      const owner = addr(b.owner), key = addr(b.key), dailyCap = uint(b.dailyCap), expiry = uint(b.expiry, 2n ** 64n - 1n), permitValue = uint(b.permitValue), permitSig = sig(b.permitSig);
+      if (!owner || !key || dailyCap === undefined || expiry === undefined || permitValue === undefined || !permitSig) return bad("session");
+      return { who: owner, call: { functionName: "openSession", args: [owner, key, dailyCap, expiry, permitValue, permitSig] } };
+    }
+    case "endSession": {
+      const owner = addr(b.owner), signature = sig(b.signature);
+      if (!owner || !signature) return bad("end session");
+      return { who: owner, call: { functionName: "endSession", args: [owner, signature] } };
     }
     case "cancel": {
       const id = uint(b.id), deadline = uint(b.deadline), signature = sig(b.signature), who = addr(b.creator);
@@ -213,7 +232,7 @@ export function createFightRelay(o: RelayOptions): FightRelay {
       if (r.ok) {
         watched.set(p.who.toLowerCase(), now());
         const id = p.call.args[0];
-        if (p.call.functionName === "startWithAuthorizations") {
+        if (p.call.functionName === "startWithAuthorizations" || p.call.functionName === "startWithSessions") {
           const t = id as { creator: Address; challenger: Address };
           watched.set(t.challenger.toLowerCase(), now());
         } else if (typeof id === "bigint" && p.call.functionName !== "claimWithSignature") {
