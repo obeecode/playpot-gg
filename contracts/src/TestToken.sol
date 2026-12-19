@@ -67,6 +67,32 @@ contract TestToken {
         _transfer(from, to, value);
     }
 
+    // EIP-2612 permit in the bytes-signature form Circle's USDC also offers.
+    bytes32 public constant PERMIT_TYPEHASH = keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)");
+    mapping(address => uint256) public nonces;
+
+    function permit(address owner, address spender, uint256 value, uint256 deadline, bytes memory signature) external {
+        require(block.timestamp <= deadline, "permit is expired");
+        bytes32 digest = keccak256(
+            abi.encodePacked(
+                "\x19\x01", DOMAIN_SEPARATOR(), keccak256(abi.encode(PERMIT_TYPEHASH, owner, spender, value, nonces[owner]++, deadline))
+            )
+        );
+        require(signature.length == 65, "invalid signature");
+        bytes32 r;
+        bytes32 sv;
+        uint8 v;
+        assembly {
+            r := mload(add(signature, 0x20))
+            sv := mload(add(signature, 0x40))
+            v := byte(0, mload(add(signature, 0x60)))
+        }
+        address signer = ecrecover(digest, v, r, sv);
+        require(signer != address(0) && signer == owner, "invalid signature");
+        allowance[owner][spender] = value;
+        emit Approval(owner, spender, value);
+    }
+
     event Transfer(address indexed from, address indexed to, uint256 value);
     event Approval(address indexed owner, address indexed spender, uint256 value);
 

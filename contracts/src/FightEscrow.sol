@@ -19,6 +19,12 @@ interface IERC3009 {
     ) external;
 }
 
+/// EIP-2612 permit with the signature as one bytes value (Circle's USDC offers this form too) and the allowance getter.
+interface IPermitToken {
+    function permit(address owner, address spender, uint256 value, uint256 deadline, bytes calldata signature) external;
+    function allowance(address owner, address spender) external view returns (uint256);
+}
+
 /// Escrow for 1v1 real-time Fight matches (testnet v0).
 ///
 /// A real-time match cannot be replayed on-chain, so this contract does not try to judge it. The referee replays the recorded
@@ -370,6 +376,123 @@ contract FightEscrow {
         IERC3009 tk = IERC3009(address(token));
         tk.receiveWithAuthorization(t.creator, address(this), t.stake, creatorAuth.validAfter, t.validBefore, nonce, creatorAuth.signature);
         tk.receiveWithAuthorization(t.challenger, address(this), t.stake, challengerAuth.validAfter, t.validBefore, nonce, challengerAuth.signature);
+    }
+
+    // ------------------------------------------------- weekly play session
+
+    /// A player signs once (and permits the token once) to let a short-lived key stand in for their wallet when they press Start. The key
+    /// can only sign "start this exact match"; stakes go from the player's own wallet into this contract and winnings come back to that
+    /// wallet, so the key can never redirect money. The chain, not our server, enforces the daily limit and the expiry.
+    bytes32 public constant SESSION_TYPEHASH =
+        keccak256("PlayPotSession(address escrow,address owner,address key,uint256 dailyCap,uint64 expiry,uint256 nonce)");
+    bytes32 public constant END_SESSION_TYPEHASH = keccak256("PlayPotEndSession(address escrow,address owner,uint256 nonce)");
+    /// What the session key signs for each player to start a match: the same terms the USDC-authorization path signs, under its own hash.
+    bytes32 public constant START_SESSION_TYPEHASH = keccak256(
+        "PlayPotFightStartBySession(address escrow,address creator,address challenger,uint256 stake,address creatorKey,address challengerKey,uint64 validBefore,bytes32 salt)"
+    );
+    uint64 public constant MAX_SESSION = 7 days;
+
+    struct Session {
+        address key;
+        uint256 dailyCap; // the most this player's stakes may add up to in one UTC day
+        uint64 expiry;
+    }
+
+    mapping(address => Session) public sessions;
+    mapping(address => uint256) public sessionNonce; // replay protection: opening or ending a session uses it up
+    mapping(address => mapping(uint256 => uint256)) public spentOnDay; // owner => day number => stakes taken
+    mapping(bytes32 => bool) public startUsed;
+
+    event SessionOpened(address indexed owner, address indexed key, uint256 dailyCap, uint64 expiry);
+    event SessionEnded(address indexed owner);
+
+    function sessionDigest(address owner, address key, uint256 dailyCap, uint64 expiry, uint256 nonce) public view returns (bytes32) {
+        return _typed(keccak256(abi.encode(SESSION_TYPEHASH, address(this), owner, key, dailyCap, expiry, nonce)));
+    }
+
+    function endSessionDigest(address owner, uint256 nonce) public view returns (bytes32) {
+        return _typed(keccak256(abi.encode(END_SESSION_TYPEHASH, address(this), owner, nonce)));
+    }
+
+    function startSessionDigest(Terms calldata t) public view returns (bytes32) {
+        return _typed(
+            keccak256(
+                abi.encode(START_SESSION_TYPEHASH, address(this), t.creator, t.challenger, t.stake, t.creatorKey, t.challengerKey, t.validBefore, t.salt)
+            )
+        );
+    }
+
+    /// Turns on a play session. `sessionSig` is the player's signature over the session; `permitSig` is their token permit for this
+    /// contract (skipped if they already have enough allowance). Anyone may submit it (normally our relayer, so the player needs no ETH).
+    function openSession(
+        address owner_,
+        address key,
+        uint256 dailyCap,
+        uint64 expiry,
+        bytes calldata sessionSig,
+        uint256 permitValue,
+        uint256 permitDeadline,
+        bytes calldata permitSig
+    ) external {
+        if (paused) revert PausedErr();
+        if (key == address(0) || owner_ == address(0) || key == owner_) revert BadParam();
+        if (dailyCap < minStake || expiry <= block.timestamp || expiry > block.timestamp + MAX_SESSION) revert BadParam();
+        uint256 nonce = sessionNonce[owner_]++;
+        if (_recover(sessionDigest(owner_, key, dailyCap, expiry, nonce), sessionSig) != owner_) revert BadSignature();
+        IPermitToken tk = IPermitToken(address(token));
+        if (permitSig.length != 0) {
+            // A stranger could submit the permit first and make this one fail; the allowance check below is what matters.
+            try tk.permit(owner_, address(this), permitValue, permitDeadline, permitSig) {} catch {}
+        }
+        if (tk.allowance(owner_, address(this)) < dailyCap) revert BadParam();
+        sessions[owner_] = Session(key, dailyCap, expiry);
+        emit SessionOpened(owner_, key, dailyCap, expiry);
+    }
+
+    /// Ends a session at once. The player may call it, or anyone may submit the player's signature (no ETH needed). Money already
+    /// in matches is unaffected; what is left of the token allowance can no longer be used by this contract.
+    function endSession(address owner_, bytes calldata sig) external {
+        if (msg.sender != owner_) {
+            if (_recover(endSessionDigest(owner_, sessionNonce[owner_]), sig) != owner_) revert BadSignature();
+        }
+        sessionNonce[owner_]++;
+        delete sessions[owner_];
+        emit SessionEnded(owner_);
+    }
+
+    /// Starts a match for two players who each have a live session: each session key has signed these exact terms. Takes both stakes in
+    /// the same call, so nobody can be left locked in alone. Refuses a start that would pass either player's daily limit.
+    function startWithSessions(Terms calldata t, bytes calldata creatorSig, bytes calldata challengerSig) external returns (uint256 id) {
+        if (paused) revert PausedErr();
+        if (
+            t.creator == address(0) || t.challenger == address(0) || t.creator == t.challenger || t.creatorKey == address(0)
+                || t.challengerKey == address(0) || t.creatorKey == t.challengerKey || t.stake < minStake || t.stake > maxStake
+        ) revert BadParam();
+        if (block.timestamp > t.validBefore) revert TooLate();
+        bytes32 used = startNonce(t);
+        if (startUsed[used]) revert WrongStatus();
+        startUsed[used] = true;
+        bytes32 digest = startSessionDigest(t);
+        _useSession(t.creator, digest, creatorSig, t.stake);
+        _useSession(t.challenger, digest, challengerSig, t.stake);
+        id = nextId++;
+        _begin(id, t.creator, t.challenger, t.creatorKey, t.challengerKey, t.stake);
+        _pull(t.creator, t.stake);
+        _pull(t.challenger, t.stake);
+    }
+
+    function _useSession(address player, bytes32 digest, bytes calldata sig, uint256 stake) internal {
+        Session memory s = sessions[player];
+        if (s.key == address(0) || block.timestamp >= s.expiry) revert TooLate();
+        if (_recover(digest, sig) != s.key) revert BadSignature();
+        uint256 day = block.timestamp / 1 days;
+        uint256 spent = spentOnDay[player][day] + stake;
+        if (spent > s.dailyCap) revert BadParam();
+        spentOnDay[player][day] = spent;
+    }
+
+    function _typed(bytes32 structHash) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash));
     }
 
     // ----------------------------------------------------------- settlement
