@@ -41,7 +41,7 @@ interface Stored {
 interface Auth { validAfter: string; validBefore: string; signature: Hex }
 
 /** A player's weekly play session as the chain has it. */
-export interface LiveSession { key: Address; dailyCap: bigint; expiry: number; spentToday: bigint }
+export interface LiveSession { key: Address; dailyCap: bigint; expiry: number; spentToday: bigint; /** The number an end-session signature must carry. */ endNonce?: bigint }
 
 /** What the board needs from the chain. The real one wraps viem; tests inject a fake. */
 export interface BoardChain {
@@ -529,7 +529,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
         sessionCache.delete(a);
         const v = await o.chain.session(a);
         if (!v || v.expiry <= now()) return ok({ active: false, supported: true });
-        return ok({ active: true, supported: true, key: v.key, dailyCap: v.dailyCap.toString(), expiry: v.expiry, spentToday: v.spentToday.toString() });
+        return ok({ active: true, supported: true, key: v.key, dailyCap: v.dailyCap.toString(), expiry: v.expiry, spentToday: v.spentToday.toString(), endNonce: (v.endNonce ?? 0n).toString() });
       } catch {
         return fail(502, "the chain did not answer: try again");
       }

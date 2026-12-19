@@ -116,7 +116,7 @@ export interface FightChain extends FightStakes {
   /** Read-only chain access for the lobby page (see fightLobby.ts). */
   lobbyReader: LobbyReader;
   /** A player's live weekly play session on the escrow (null when none, or it has run out). */
-  sessionOf(owner: Address): Promise<{ key: Address; dailyCap: bigint; expiry: number; spentToday: bigint; pocket: Address } | null>;
+  sessionOf(owner: Address): Promise<{ key: Address; dailyCap: bigint; expiry: number; spentToday: bigint; pocket: Address; endNonce: bigint } | null>;
   /** The pocket address a player's permit must name for these session rules, and the token nonce the permit must use. */
   pocketFor(owner: Address, key: Address, dailyCap: bigint, expiry: bigint): Promise<{ pocket: Address; permitNonce: bigint; maxSessionSec: number }>;
 }
@@ -263,8 +263,8 @@ export async function createFightChain(opts: { rpcUrl: string; escrow: Address; 
       const expiry = Number(r[2]);
       if (r[0] === "0x0000000000000000000000000000000000000000" || expiry <= now()) return null;
       const day = BigInt(Math.floor(now() / 86_400));
-      const spentToday = (await esc("spentOnDay", [owner, day])) as bigint;
-      return { key: r[0], dailyCap: r[1], expiry, spentToday, pocket: r[3] };
+      const [spentToday, endNonce] = (await Promise.all([esc("spentOnDay", [owner, day]), esc("sessionNonce", [owner])])) as [bigint, bigint];
+      return { key: r[0], dailyCap: r[1], expiry, spentToday, pocket: r[3], endNonce };
     },
     async pocketFor(owner, key, dailyCap, expiry) {
       const [pocket, permitNonce, maxSession] = await Promise.all([
