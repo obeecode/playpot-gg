@@ -380,11 +380,10 @@ contract FightEscrow {
 
     // ------------------------------------------------- weekly play session
 
-    /// A player signs once (and permits the token once) to let a short-lived key stand in for their wallet when they press Start. The key
-    /// can only sign "start this exact match"; stakes go from the player's own wallet into this contract and winnings come back to that
-    /// wallet, so the key can never redirect money. The chain, not our server, enforces the daily limit and the expiry.
-    bytes32 public constant SESSION_TYPEHASH =
-        keccak256("PlayPotSession(address escrow,address owner,address key,uint256 dailyCap,uint64 expiry,uint256 nonce)");
+    /// A player signs ONE token permit a week. The permit's spender is a small "pocket" contract at an address worked out from the
+    /// session's rules (owner, session key, daily limit, expiry), so signing the permit to that address is also agreeing to those rules,
+    /// and nothing else is needed. Only this escrow can use the pocket, and only with the session key's signature, inside the daily limit
+    /// and before the expiry. The key can only sign "start this exact match": stakes leave the player's wallet and winnings return to it.
     bytes32 public constant END_SESSION_TYPEHASH = keccak256("PlayPotEndSession(address escrow,address owner,uint256 nonce)");
     /// What the session key signs for each player to start a match: the same terms the USDC-authorization path signs, under its own hash.
     bytes32 public constant START_SESSION_TYPEHASH = keccak256(
@@ -396,18 +395,24 @@ contract FightEscrow {
         address key;
         uint256 dailyCap; // the most this player's stakes may add up to in one UTC day
         uint64 expiry;
+        address pocket;
     }
 
     mapping(address => Session) public sessions;
-    mapping(address => uint256) public sessionNonce; // replay protection: opening or ending a session uses it up
+    mapping(address => uint256) public sessionNonce; // replay protection for endSession signatures
     mapping(address => mapping(uint256 => uint256)) public spentOnDay; // owner => day number => stakes taken
     mapping(bytes32 => bool) public startUsed;
 
-    event SessionOpened(address indexed owner, address indexed key, uint256 dailyCap, uint64 expiry);
+    event SessionOpened(address indexed owner, address indexed key, uint256 dailyCap, uint64 expiry, address pocket);
     event SessionEnded(address indexed owner);
 
-    function sessionDigest(address owner, address key, uint256 dailyCap, uint64 expiry, uint256 nonce) public view returns (bytes32) {
-        return _typed(keccak256(abi.encode(SESSION_TYPEHASH, address(this), owner, key, dailyCap, expiry, nonce)));
+    /// The address the player's permit must name as spender for these rules. Nothing is deployed there until the session opens.
+    function pocketFor(address owner_, address key, uint256 dailyCap, uint64 expiry) public view returns (address) {
+        bytes32 salt = keccak256(abi.encode(owner_, key, dailyCap, expiry));
+        bytes32 h = keccak256(
+            abi.encodePacked(bytes1(0xff), address(this), salt, keccak256(abi.encodePacked(type(SessionPocket).creationCode, abi.encode(address(this), address(token)))))
+        );
+        return address(uint160(uint256(h)));
     }
 
     function endSessionDigest(address owner, uint256 nonce) public view returns (bytes32) {
@@ -422,35 +427,28 @@ contract FightEscrow {
         );
     }
 
-    /// Turns on a play session. `sessionSig` is the player's signature over the session; `permitSig` is their token permit for this
-    /// contract (skipped if they already have enough allowance). Anyone may submit it (normally our relayer, so the player needs no ETH).
+    /// Turns on a play session from the player's one permit (a signature on the token, naming `pocketFor(...)` as spender, for at
+    /// least the daily limit and no later than the expiry). Anyone may submit it (normally our relayer, so the player needs no ETH).
+    /// The permit is the only proof needed: it only verifies if the player signed for exactly this pocket, and so for exactly these rules.
     function openSession(
         address owner_,
         address key,
         uint256 dailyCap,
         uint64 expiry,
-        bytes calldata sessionSig,
         uint256 permitValue,
-        uint256 permitDeadline,
         bytes calldata permitSig
     ) external {
         if (paused) revert PausedErr();
         if (key == address(0) || owner_ == address(0) || key == owner_) revert BadParam();
-        if (dailyCap < minStake || expiry <= block.timestamp || expiry > block.timestamp + MAX_SESSION) revert BadParam();
-        uint256 nonce = sessionNonce[owner_]++;
-        if (_recover(sessionDigest(owner_, key, dailyCap, expiry, nonce), sessionSig) != owner_) revert BadSignature();
-        IPermitToken tk = IPermitToken(address(token));
-        if (permitSig.length != 0) {
-            // A stranger could submit the permit first and make this one fail; the allowance check below is what matters.
-            try tk.permit(owner_, address(this), permitValue, permitDeadline, permitSig) {} catch {}
-        }
-        if (tk.allowance(owner_, address(this)) < dailyCap) revert BadParam();
-        sessions[owner_] = Session(key, dailyCap, expiry);
-        emit SessionOpened(owner_, key, dailyCap, expiry);
+        if (dailyCap < minStake || permitValue < dailyCap || expiry <= block.timestamp || expiry > block.timestamp + MAX_SESSION) revert BadParam();
+        address pocket = address(new SessionPocket{salt: keccak256(abi.encode(owner_, key, dailyCap, expiry))}(address(this), address(token)));
+        IPermitToken(address(token)).permit(owner_, pocket, permitValue, expiry, permitSig); // reverts unless the player signed for this pocket
+        sessions[owner_] = Session(key, dailyCap, expiry, pocket);
+        emit SessionOpened(owner_, key, dailyCap, expiry, pocket);
     }
 
     /// Ends a session at once. The player may call it, or anyone may submit the player's signature (no ETH needed). Money already
-    /// in matches is unaffected; what is left of the token allowance can no longer be used by this contract.
+    /// in matches is unaffected; what is left of the token allowance can no longer be used, because only a live session can reach the pocket.
     function endSession(address owner_, bytes calldata sig) external {
         if (msg.sender != owner_) {
             if (_recover(endSessionDigest(owner_, sessionNonce[owner_]), sig) != owner_) revert BadSignature();
@@ -477,8 +475,8 @@ contract FightEscrow {
         _useSession(t.challenger, digest, challengerSig, t.stake);
         id = nextId++;
         _begin(id, t.creator, t.challenger, t.creatorKey, t.challengerKey, t.stake);
-        _pull(t.creator, t.stake);
-        _pull(t.challenger, t.stake);
+        SessionPocket(sessions[t.creator].pocket).pull(t.creator, t.stake);
+        SessionPocket(sessions[t.challenger].pocket).pull(t.challenger, t.stake);
     }
 
     function _useSession(address player, bytes32 digest, bytes calldata sig, uint256 stake) internal {
@@ -734,5 +732,22 @@ contract FightEscrow {
     function _push(address to, uint256 amount) internal {
         (bool ok, bytes memory ret) = address(token).call(abi.encodeCall(IERC20Minimal.transfer, (to, amount)));
         if (!ok || (ret.length != 0 && !abi.decode(ret, (bool)))) revert TransferFailed();
+    }
+}
+
+/// Holds a player's weekly token allowance. Only the escrow that created it can use it.
+contract SessionPocket {
+    address public immutable escrow;
+    address public immutable token;
+
+    constructor(address escrow_, address token_) {
+        escrow = escrow_;
+        token = token_;
+    }
+
+    function pull(address from, uint256 amount) external {
+        require(msg.sender == escrow, "only the escrow");
+        (bool ok, bytes memory ret) = token.call(abi.encodeCall(IERC20Minimal.transferFrom, (from, escrow, amount)));
+        require(ok && (ret.length == 0 || abi.decode(ret, (bool))), "pull failed");
     }
 }

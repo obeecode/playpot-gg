@@ -18,18 +18,17 @@ contract FightEscrowSessionTest is FightFixture {
         return abi.encodePacked(r, s, v);
     }
 
-    function _permit(uint256 pk, uint256 value, uint256 deadline) internal view returns (bytes memory) {
+    function _permit(uint256 pk, address spender, uint256 value, uint256 deadline) internal view returns (bytes memory) {
         address owner = vm.addr(pk);
-        bytes32 h = keccak256(abi.encode(token.PERMIT_TYPEHASH(), owner, address(escrow), value, token.nonces(owner), deadline));
+        bytes32 h = keccak256(abi.encode(token.PERMIT_TYPEHASH(), owner, spender, value, token.nonces(owner), deadline));
         return _sign(pk, keccak256(abi.encodePacked("\x19\x01", token.DOMAIN_SEPARATOR(), h)));
     }
 
     function _open(uint256 pk, address key, uint256 cap, uint64 expiry) internal {
         address owner = vm.addr(pk);
-        bytes memory sig = _sign(pk, escrow.sessionDigest(owner, key, cap, expiry, escrow.sessionNonce(owner)));
-        bytes memory pm = _permit(pk, cap * 7, expiry);
+        bytes memory pm = _permit(pk, escrow.pocketFor(owner, key, cap, expiry), cap * 7, expiry);
         vm.prank(relayer);
-        escrow.openSession(owner, key, cap, expiry, sig, cap * 7, expiry, pm);
+        escrow.openSession(owner, key, cap, expiry, cap * 7, pm);
     }
 
     function _terms(uint256 stake, bytes32 salt) internal view returns (FightEscrow.Terms memory t) {
@@ -118,14 +117,12 @@ contract FightEscrowSessionTest is FightFixture {
         escrow.startWithSessions(t, a, b);
     }
 
-    function test_endingASessionStopsIt_andAnOldSignatureCannotReopenIt() public {
+    function test_endingASessionStopsIt_andAnOldPermitCannotReopenIt() public {
         uint64 exp = uint64(block.timestamp + 7 days);
-        uint256 n = escrow.sessionNonce(p1);
-        bytes memory openSig = _sign(PK_P1, escrow.sessionDigest(p1, s1, CAP, exp, n - 1)); // the one used in setUp
-        bytes memory endSig = _sign(PK_P1, escrow.endSessionDigest(p1, n));
+        bytes memory endSig = _sign(PK_P1, escrow.endSessionDigest(p1, escrow.sessionNonce(p1)));
         vm.prank(relayer);
         escrow.endSession(p1, endSig); // gasless: a stranger submits the player's signature
-        (address key,,) = escrow.sessions(p1);
+        (address key,,,) = escrow.sessions(p1);
         assertEq(key, address(0));
 
         FightEscrow.Terms memory t = _terms(STAKE, bytes32("a"));
@@ -136,37 +133,49 @@ contract FightEscrowSessionTest is FightFixture {
         vm.expectRevert(FightEscrow.TooLate.selector);
         escrow.startWithSessions(t, a, b);
 
+        // the permit from setUp is spent (and the pocket exists): it cannot open the same session again
+        bytes memory again = _permit(PK_P1, escrow.pocketFor(p1, s1, CAP, exp), CAP * 7, exp);
         vm.prank(relayer);
-        vm.expectRevert(FightEscrow.BadSignature.selector); // replaying the old open signature
-        escrow.openSession(p1, s1, CAP, exp, openSig, 0, 0, "");
+        vm.expectRevert();
+        escrow.openSession(p1, s1, CAP, exp, CAP * 7, again);
     }
 
     function test_aSessionCannotBeLongerThanAWeekOrBelowTheMinimumStake() public {
-        bytes memory sig = _sign(PK_P1, escrow.sessionDigest(p1, s1, CAP, uint64(block.timestamp + 8 days), escrow.sessionNonce(p1)));
+        uint64 long = uint64(block.timestamp + 8 days);
+        bytes memory pm = _permit(PK_P1, escrow.pocketFor(p1, s1, CAP, long), CAP * 7, long);
         vm.prank(relayer);
         vm.expectRevert(FightEscrow.BadParam.selector);
-        escrow.openSession(p1, s1, CAP, uint64(block.timestamp + 8 days), sig, 0, 0, "");
-        sig = _sign(PK_P1, escrow.sessionDigest(p1, s1, 1e6, uint64(block.timestamp + 1 days), escrow.sessionNonce(p1)));
+        escrow.openSession(p1, s1, CAP, long, CAP * 7, pm);
+        uint64 ok = uint64(block.timestamp + 1 days);
+        pm = _permit(PK_P1, escrow.pocketFor(p1, s1, 1e6, ok), 7e6, ok);
         vm.prank(relayer);
         vm.expectRevert(FightEscrow.BadParam.selector);
-        escrow.openSession(p1, s1, 1e6, uint64(block.timestamp + 1 days), sig, 0, 0, "");
+        escrow.openSession(p1, s1, 1e6, ok, 7e6, pm);
     }
 
-    function test_openingNeedsEnoughAllowance() public {
+    function test_aPermitForOtherRulesOpensNothing() public {
+        // the player signed for a $100 limit; a relayer cannot turn it into $200, change the key, or change the expiry
         uint64 exp = uint64(block.timestamp + 1 days);
         address who = vm.addr(0x77);
-        bytes memory sig = _sign(0x77, escrow.sessionDigest(who, s1, CAP, exp, 0));
-        vm.prank(relayer);
-        vm.expectRevert(FightEscrow.BadParam.selector);
-        escrow.openSession(who, s1, CAP, exp, sig, 0, 0, ""); // no permit and no allowance
+        token.mint(who, 1000e6);
+        bytes memory pm = _permit(0x77, escrow.pocketFor(who, s1, 100e6, exp), 700e6, exp);
+        vm.startPrank(relayer);
+        vm.expectRevert();
+        escrow.openSession(who, s1, 200e6, exp, 700e6, pm);
+        vm.expectRevert();
+        escrow.openSession(who, s2, 100e6, exp, 700e6, pm);
+        vm.expectRevert();
+        escrow.openSession(who, s1, 100e6, exp + 1, 700e6, pm);
+        escrow.openSession(who, s1, 100e6, exp, 700e6, pm); // exactly what was signed works
+        vm.stopPrank();
     }
 
-    function test_aStolenSignatureOfAnotherPlayerOpensNothing() public {
+    function test_aSignatureByAnotherWalletOpensNothing() public {
         uint64 exp = uint64(block.timestamp + 1 days);
-        bytes memory sig = _sign(PK_BAD, escrow.sessionDigest(p1, s1, CAP, exp, escrow.sessionNonce(p1)));
+        bytes memory pm = _permit(PK_BAD, escrow.pocketFor(p1, s1, CAP, exp), CAP * 7, exp);
         vm.prank(relayer);
-        vm.expectRevert(FightEscrow.BadSignature.selector);
-        escrow.openSession(p1, s1, CAP, exp, sig, 0, 0, "");
+        vm.expectRevert();
+        escrow.openSession(p1, s1, CAP, exp, CAP * 7, pm);
     }
 
     function test_aSettledSessionMatchPaysTheWalletNotTheKey() public {
