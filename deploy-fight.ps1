@@ -35,7 +35,11 @@ for ($try = 1; $try -le 3 -and -not $pk; $try++) {
   $cand = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)).Trim()
   if ($cand -notmatch '^0x') { $cand = "0x" + $cand }
   if ($cand -match '^0x[0-9a-fA-F]{64}$') { $pk = $cand }
-  else { Write-Host ("That was not a full key: I got " + ($cand.Length - 2) + " characters, a key has 64 (after the 0x). Nothing was shown or sent. Try again; right-click in the window to paste.") -ForegroundColor Yellow }
+  elseif ($try -ge 1) { $vis = (Read-Host "The hidden box did not take the paste. Paste it once more here (it WILL show on screen; do not screenshot it, the screen clears after)").Trim()
+    if ($vis -notmatch '^0x') { $vis = "0x" + $vis }
+    Clear-Host
+    if ($vis -match '^0x[0-9a-fA-F]{64}$') { $pk = $vis } }
+  if (-not $pk) { Write-Host ("That was not a full key: I got " + ($cand.Length - 2) + " characters, a key has 64 (after the 0x). Nothing was shown or sent. Try again.") -ForegroundColor Yellow }
 }
 if (-not $pk) { Pop-Location; throw "No valid key entered. Nothing was deployed." }
 $env:TOKEN = $token; $env:REFEREE = $referee; $env:ARBITER = $arbiter; $env:TREASURY = $treasury
