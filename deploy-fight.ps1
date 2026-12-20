@@ -23,14 +23,21 @@ else { Write-Host "Unexpected answer above. Stop and tell Claude what it says." 
 
 Write-Host "2/5  Building and testing the contracts..."
 Push-Location (Join-Path $repo "contracts")
-forge build
+forge build --quiet
 if ($LASTEXITCODE -ne 0) { Pop-Location; throw "forge build failed" }
 forge test --match-contract FightEscrow
 if ($LASTEXITCODE -ne 0) { Pop-Location; throw "contract tests failed; not deploying" }
 
 Write-Host "3/5  Deploying. Paste the deployer private key when asked (nothing shows as you paste), then press Enter."
-$sec = Read-Host "Deployer private key (0x...)" -AsSecureString
-$pk = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
+$pk = $null
+for ($try = 1; $try -le 3 -and -not $pk; $try++) {
+  $sec = Read-Host "Deployer private key (0x + 64 letters/digits)" -AsSecureString
+  $cand = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)).Trim()
+  if ($cand -notmatch '^0x') { $cand = "0x" + $cand }
+  if ($cand -match '^0x[0-9a-fA-F]{64}$') { $pk = $cand }
+  else { Write-Host ("That was not a full key: I got " + ($cand.Length - 2) + " characters, a key has 64 (after the 0x). Nothing was shown or sent. Try again; right-click in the window to paste.") -ForegroundColor Yellow }
+}
+if (-not $pk) { Pop-Location; throw "No valid key entered. Nothing was deployed." }
 $env:TOKEN = $token; $env:REFEREE = $referee; $env:ARBITER = $arbiter; $env:TREASURY = $treasury
 $env:CHALLENGE_WINDOW = "60"; $env:MATCH_DURATION = "1800"
 try {
