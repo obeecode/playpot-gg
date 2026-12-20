@@ -2,7 +2,7 @@
 # Run from the playpot-gg folder:   powershell -ExecutionPolicy Bypass -File .\deploy-fight.ps1
 # It asks for the DEPLOYER private key in a hidden prompt. The key is used for this one deploy and is never saved or printed.
 # The deployer only needs a little Base Sepolia ETH for gas. It does not own the contract (the referee and arbiter are fixed below).
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"   # forge and cast print progress and errors on stderr; we check exit codes ourselves
 $repo = $PSScriptRoot
 $rpc = "https://sepolia.base.org"
 $token = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"     # Circle test USDC, Base Sepolia
@@ -17,9 +17,9 @@ foreach ($tool in "forge", "cast") {
 Write-Host "1/5  Checking that Circle's test USDC accepts our kind of permit signature..."
 $out = (cast call $token "permit(address,address,uint256,uint256,bytes)" 0x0000000000000000000000000000000000000001 0x0000000000000000000000000000000000000002 1 99999999999 ("0x" + ("00" * 65)) --rpc-url $rpc 2>&1) | Out-String
 Write-Host $out.Trim()
-if ($out -match "function selector was not recognized|FiatToken: function not found") { throw "This USDC has no permit with a bytes signature. Stop here and tell Claude; do not deploy." }
-if ($out -notmatch "revert|invalid|signature|error") { Write-Host "Unexpected answer above. Tell Claude what it says before going on." -ForegroundColor Yellow }
-else { Write-Host "OK: the function exists (it refuses the fake signature, which is what we want)." -ForegroundColor Green }
+if ($out -match "ECRecover|invalid signature|FiatToken: invalid|signature") { Write-Host "OK: the permit function exists (it refused the fake signature, which is what we want)." -ForegroundColor Green }
+elseif ($out -match "function selector was not recognized|function not found|execution reverted\s*$") { throw "This USDC has no permit with a bytes signature. Stop here and tell Claude; do not deploy." }
+else { Write-Host "Unexpected answer above. Stop and tell Claude what it says." -ForegroundColor Yellow; throw "unexpected permit check answer" }
 
 Write-Host "2/5  Building and testing the contracts..."
 Push-Location (Join-Path $repo "contracts")
