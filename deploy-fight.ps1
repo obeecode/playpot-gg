@@ -1,0 +1,58 @@
+# Deploys the new FightEscrow (weekly play sessions) to Base Sepolia, then points live.env.ps1 at it.
+# Run from the playpot-gg folder:   powershell -ExecutionPolicy Bypass -File .\deploy-fight.ps1
+# It asks for the DEPLOYER private key in a hidden prompt. The key is used for this one deploy and is never saved or printed.
+# The deployer only needs a little Base Sepolia ETH for gas. It does not own the contract (the referee and arbiter are fixed below).
+$ErrorActionPreference = "Stop"
+$repo = $PSScriptRoot
+$rpc = "https://sepolia.base.org"
+$token = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"     # Circle test USDC, Base Sepolia
+$referee = "0xC3Abd6eD23D0b57dCBB0fA0C6F4f45eD745d2DB5"
+$arbiter = "0x372a02FC8013013add49aD758eB682926E68750d"
+$treasury = "0x25f2c0C83a53B95De574836671bd9aBB3df77c37"
+
+foreach ($tool in "forge", "cast") {
+  if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool is not installed or not on PATH. Open the terminal where forge worked before, then run this again." }
+}
+
+Write-Host "1/5  Checking that Circle's test USDC accepts our kind of permit signature..."
+$out = (cast call $token "permit(address,address,uint256,uint256,bytes)" 0x0000000000000000000000000000000000000001 0x0000000000000000000000000000000000000002 1 99999999999 ("0x" + ("00" * 65)) --rpc-url $rpc 2>&1) | Out-String
+Write-Host $out.Trim()
+if ($out -match "function selector was not recognized|FiatToken: function not found") { throw "This USDC has no permit with a bytes signature. Stop here and tell Claude; do not deploy." }
+if ($out -notmatch "revert|invalid|signature|error") { Write-Host "Unexpected answer above. Tell Claude what it says before going on." -ForegroundColor Yellow }
+else { Write-Host "OK: the function exists (it refuses the fake signature, which is what we want)." -ForegroundColor Green }
+
+Write-Host "2/5  Building and testing the contracts..."
+Push-Location (Join-Path $repo "contracts")
+forge build
+if ($LASTEXITCODE -ne 0) { Pop-Location; throw "forge build failed" }
+forge test --match-contract FightEscrow
+if ($LASTEXITCODE -ne 0) { Pop-Location; throw "contract tests failed; not deploying" }
+
+Write-Host "3/5  Deploying. Paste the deployer private key when asked (nothing shows as you paste), then press Enter."
+$sec = Read-Host "Deployer private key (0x...)" -AsSecureString
+$pk = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
+$env:TOKEN = $token; $env:REFEREE = $referee; $env:ARBITER = $arbiter; $env:TREASURY = $treasury
+$env:CHALLENGE_WINDOW = "60"; $env:MATCH_DURATION = "1800"
+try {
+  $log = (forge script script/DeployFight.s.sol --rpc-url $rpc --private-key $pk --broadcast 2>&1) | Out-String
+} finally { $pk = $null; Remove-Item Env:\TOKEN, Env:\REFEREE, Env:\ARBITER, Env:\TREASURY -ErrorAction SilentlyContinue }
+Pop-Location
+Write-Host $log
+$m = [regex]::Match($log, "FIGHT_ESCROW\s*=\s*(0x[0-9a-fA-F]{40})")
+if (-not $m.Success) { throw "Could not find the new address in the output above. Tell Claude what it says." }
+$addr = $m.Groups[1].Value
+
+Write-Host "4/5  New escrow: $addr"
+Write-Host "     Waiting for it to be readable on chain..."
+Start-Sleep -Seconds 6
+cast call $addr "MAX_SESSION()(uint256)" --rpc-url $rpc
+
+Write-Host "5/5  Pointing live.env.ps1 at it..."
+$envFile = Join-Path $repo "live.env.ps1"
+if (-not (Test-Path $envFile)) { throw "live.env.ps1 not found. Run .\start-fight.ps1 once first." }
+$lines = Get-Content $envFile | Where-Object { $_ -notmatch '^\s*\$env:FIGHT_ESCROW\s*=' }
+$lines += "`$env:FIGHT_ESCROW = `"$addr`""
+$lines | Set-Content -Path $envFile -Encoding ASCII
+Write-Host ""
+Write-Host "Done. New FightEscrow: $addr" -ForegroundColor Green
+Write-Host "Tell Claude this address (it is public) so the deployment file and docs get updated, then run .\start-fight.ps1"
