@@ -30,6 +30,7 @@ if (-not (Test-Path $envFile)) {
 # Your private settings for PlayPot. This file stays on this PC and git ignores it. Never paste it into a chat.
 $env:ESCROW = "0x558f479c8de7019AA26893e743e4e9FF3F989FfD"
 $env:JINX_ESCROW = "0xd8604826C40B57dA7472A1A813C10DC20Aa7555e"
+$env:FIGHT_ESCROW = "0x605F5CA99829D8FB39931954693b6179BCF14905"
 $env:REFEREE_PK = "0xPUT_THE_REFEREE_PRIVATE_KEY_HERE"
 $env:TUNNEL_NAME = "playpot"
 $env:TUNNEL_HOST = "app.playpot.gg"
