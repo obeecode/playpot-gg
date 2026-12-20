@@ -42,6 +42,10 @@ for ($try = 1; $try -le 3 -and -not $pk; $try++) {
   if (-not $pk) { Write-Host ("That was not a full key: I got " + ($cand.Length - 2) + " characters, a key has 64 (after the 0x). Nothing was shown or sent. Try again.") -ForegroundColor Yellow }
 }
 if (-not $pk) { Pop-Location; throw "No valid key entered. Nothing was deployed." }
+$deployer = (cast wallet address --private-key $pk 2>$null | Out-String).Trim()
+$bal = (cast balance $deployer --rpc-url $rpc --ether 2>$null | Out-String).Trim()
+Write-Host "Deployer wallet: $deployer   balance: $bal ETH (Base Sepolia)"
+if ([double]$bal -lt 0.0003) { Pop-Location; throw "The deployer wallet needs about 0.0003 Base Sepolia ETH for gas. Send some to $deployer from the Coinbase faucet, wait a minute, and run this again. Nothing was deployed and live.env.ps1 was not changed." }
 $env:TOKEN = $token; $env:REFEREE = $referee; $env:ARBITER = $arbiter; $env:TREASURY = $treasury
 $env:CHALLENGE_WINDOW = "60"; $env:MATCH_DURATION = "1800"
 try {
@@ -55,7 +59,9 @@ $addr = $m.Groups[1].Value
 
 Write-Host "4/5  New escrow: $addr"
 Write-Host "     Waiting for it to be readable on chain..."
-Start-Sleep -Seconds 6
+Start-Sleep -Seconds 8
+$code = (cast code $addr --rpc-url $rpc 2>$null | Out-String).Trim()
+if ($code.Length -lt 20) { throw "The deploy did NOT land (no contract at $addr). live.env.ps1 was not changed. Read the error above (usually not enough ETH) and run this again." }
 cast call $addr "MAX_SESSION()(uint256)" --rpc-url $rpc
 
 Write-Host "5/5  Pointing live.env.ps1 at it..."
