@@ -139,7 +139,7 @@ describe("offer board", () => {
     const s = setup();
     assert.equal((await post(s, 1_000_000n)).r.status, 422);
     assert.equal((await post(s, 200_000_000n)).r.status, 422);
-    for (let i = 0; i < 3; i++) assert.equal((await post(s)).r.status, 200);
+    for (let i = 0; i < 20; i++) assert.equal((await post(s)).r.status, 200);
     assert.equal((await post(s)).r.status, 429);
   });
 

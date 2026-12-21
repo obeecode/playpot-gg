@@ -183,7 +183,7 @@ export interface FightBoard {
 export function createFightBoard(o: BoardOptions): FightBoard {
   const now = o.now ?? (() => Math.floor(Date.now() / 1000));
   const startWindow = o.startWindowSec ?? 150;
-  const perCreator = o.maxOffersPerCreator ?? 3;
+  const perCreator = o.maxOffersPerCreator ?? 20;
   const maxOffers = o.maxOffers ?? 500;
   const log = o.log ?? (() => {});
   const byIp = new RateLimiter(120, 60_000);
