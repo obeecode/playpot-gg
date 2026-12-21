@@ -581,7 +581,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
         .filter((s) => s.status === "started" && s.matchId !== undefined && (s.creator === x || s.challenger === x))
         .sort((p, q) => (q.acceptedAt ?? q.createdAt) - (p.acceptedAt ?? p.createdAt))
         .slice(0, Math.max(1, Math.min(limit, 200)))
-        .map((s) => ({ matchId: s.matchId, offerId: s.id, role: s.creator === x ? "host" : "guest", opponent: s.creator === x ? s.challenger : s.creator, stake: s.stake, at: s.acceptedAt ?? s.createdAt, tx: s.tx }));
+        .map((s) => ({ matchId: s.matchId, offerId: s.id, role: s.creator === x ? "host" : "guest", opponent: s.creator === x ? s.challenger : s.creator, stake: s.stake, penaltyBps: s.penaltyBps ?? 0, at: s.acceptedAt ?? s.createdAt, tx: s.tx }));
     },
     mine(a) {
       tick();
