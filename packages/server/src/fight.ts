@@ -27,6 +27,9 @@ export interface FightOptions {
   mainFile?: string; // the build to serve, relative to fork-core/src; default main.ws1.js (the build with online play)
   maxMessageBytes?: number;
   keepAliveMs?: number;
+  /** How long a player who dropped mid-match has to come back, per window (three windows, then they lose). Default 40 s. */
+  graceMs?: number;
+  settleRetryMs?: number;
   statsMs?: number; // how often a room's timing summary is logged (default 5000)
   log?: (line: string) => void;
   referee?: LocalAccount; // with this, every room is recorded in a hash chain that the referee signs when the match ends
@@ -307,8 +310,22 @@ export function createFight(o: FightOptions) {
     log?: FightLog;
     code: string;
     stats?: ReturnType<typeof setInterval>;
+    /** Staked rooms only: the match began (both players were in), so a drop is a pause and not the end. */
+    started?: boolean;
+    /** Players whose connection is gone while the match is paused. */
+    gone?: Set<"host" | "guest">;
+    /** Who pressed "leave match" (a deliberate walk-out: no waiting). */
+    byeBy?: "host" | "guest";
+    strikes?: number; // 40-second windows the lone absent player has used up
+    windows?: number; // all windows used in this match
+    timer?: ReturnType<typeof setTimeout>;
   }
   const rooms = new Map<string, Room>();
+  /** Staked rooms whose match is over: nobody can join them again, even before the result is on the chain. */
+  const over = new Set<string>();
+  const graceMs = o.graceMs ?? 40_000;
+  const STRIKES = 3; // a player who is gone loses the match after three 40-second windows
+  const MAX_WINDOWS = 6; // and a match can be paused for at most this many windows in all, however often they return
   const log = o.log ?? ((l: string) => console.log(l));
   /** Timing per player: how many messages arrived, the longest silence between two of them, and the last ping round trip. */
   const timing = new WeakMap<WebSocket, { n: number; last: number; maxGap: number; rtt: number; pingAt: number }>();
@@ -364,9 +381,9 @@ export function createFight(o: FightOptions) {
         const d = decideOutcome(replay, file.head.reason);
         const id = file.head.room;
         try {
-          const r = await o.stakes.settle({ matchId, outcome: d.outcome, record: file.head.head, p1Score: replay.score[0], p2Score: replay.score[1] });
+          const r = await settleOnChain({ matchId, outcome: d.outcome, record: file.head.head, p1Score: replay.score[0], p2Score: replay.score[1] });
           settlements.set(id, { matchId: String(matchId), outcome: d.outcome, reason: d.reason, tx: r.tx });
-          log(`[fight] settled match ${matchId} on the chain: ${["", "host wins", "guest wins", "void, refunded"][d.outcome]} (${d.reason})`);
+          log(`[fight] settled match ${matchId} on the chain: ${["", "host wins", "guest wins", "void, refunded", "host defaulted", "guest defaulted"][d.outcome]} (${d.reason})`);
         } catch (e) {
           settlements.set(id, { matchId: String(matchId), outcome: d.outcome, reason: d.reason, error: (e as Error).message.slice(0, 200) });
           log(`[fight] could not settle match ${matchId}: ${(e as Error).message.slice(0, 200)}`);
@@ -378,11 +395,91 @@ export function createFight(o: FightOptions) {
     }
   }
 
+  /** Sends the result, trying again when the chain or network hiccups. */
+  async function settleOnChain(args: Parameters<NonNullable<FightOptions["stakes"]>["settle"]>[0]) {
+    const stakes = o.stakes!;
+    let last: unknown;
+    for (let i = 0; i < 5; i++) {
+      try {
+        return await stakes.settle(args);
+      } catch (e) {
+        last = e;
+        if (/not active|different referee/.test((e as Error).message)) break; // a real refusal, not a hiccup
+        await new Promise((r) => setTimeout(r, o.settleRetryMs ?? 3000 * (i + 1)));
+      }
+    }
+    throw last;
+  }
+
+  /** A started match with nothing recorded (it ended before any play): still closed on the chain, so it cannot be replayed. */
+  async function settleEmpty(r: Room, reason: string) {
+    const matchId = matchOfRoom(r.code);
+    if (!o.stakes || matchId === undefined || !r.started) return;
+    try {
+      const tx = await settleOnChain({ matchId, outcome: 3, record: ("0x" + "00".repeat(32)) as `0x${string}`, p1Score: 0, p2Score: 0 });
+      settlements.set(r.code, { matchId: String(matchId), outcome: 3, reason: `nothing was played (${reason}): refunded`, tx: tx.tx });
+      log(`[fight] settled match ${matchId}: void, refunded (nothing was played, ${reason})`);
+    } catch (e) {
+      settlements.set(r.code, { matchId: String(matchId), outcome: 3, reason, error: (e as Error).message.slice(0, 200) });
+      log(`[fight] could not settle match ${matchId}: ${(e as Error).message.slice(0, 200)}`);
+    }
+  }
+
+  /** The match is over for good: close the record (the referee decides the result), free the room, tell whoever is still here. */
+  function finish(r: Room, reason: string) {
+    if (rooms.get(r.code) !== r) return;
+    clearTimeout(r.timer);
+    clearInterval(r.stats);
+    rooms.delete(r.code);
+    if (matchOfRoom(r.code) !== undefined) over.add(r.code);
+    closeRecord(r, reason);
+    for (const w of [r.host, r.guest]) {
+      if (w && w.readyState === w.OPEN) {
+        w.send("sleft");
+        w.close(1000);
+      }
+    }
+  }
+
+  /** Staked match: work out what the pause means now, after anyone left or came back. */
+  function pauseCheck(r: Room) {
+    clearTimeout(r.timer);
+    const gone = r.gone ?? new Set();
+    if (gone.size === 0) {
+      r.strikes = 0;
+      log(`[fight] room ${r.code}: both players are back, the match goes on`);
+      for (const w of [r.host, r.guest]) w?.send("sresume");
+      return;
+    }
+    if (gone.size === 2) {
+      // both connections broke (a server or network fault, or both left): nobody is at fault, and nobody loses anything
+      log(`[fight] room ${r.code}: both players are gone, waiting ${graceMs / 1000} s for them to return`);
+      r.timer = setTimeout(() => finish(r, "both left"), graceMs);
+      r.timer.unref?.();
+      return;
+    }
+    const goner = gone.has("host") ? "host" : "guest";
+    const stayer = r[goner === "host" ? "guest" : "host"];
+    const strike = (r.strikes ?? 0) + 1;
+    log(`[fight] room ${r.code}: ${goner} is gone, window ${strike} of ${STRIKES}`);
+    stayer?.send(`spause:${strike}:${Math.round(graceMs / 1000)}`);
+    r.timer = setTimeout(() => {
+      r.strikes = (r.strikes ?? 0) + 1;
+      r.windows = (r.windows ?? 0) + 1;
+      if (r.strikes >= STRIKES || r.windows >= MAX_WINDOWS) finish(r, `${goner} left`);
+      else pauseCheck(r);
+    }, graceMs);
+    r.timer.unref?.();
+  }
+
   /** Signs and stores the match record, if there is one. */
   function closeRecord(r: Room, reason: string) {
     const record = r.log;
     r.log = undefined;
-    if (!record || !o.referee || record.entries.length === 0) return;
+    if (!record || !o.referee || record.entries.length === 0) {
+      void settleEmpty(r, reason);
+      return;
+    }
     const referee = o.referee;
     void record.finalize(referee, reason, now()).then((file) => {
       finished.set(record.room, file);
@@ -413,7 +510,13 @@ export function createFight(o: FightOptions) {
       return r ? (role === "host" ? r.guest : r.host) : undefined;
     };
     let room = rooms.get(code);
-    if (role === "guest" && !room?.host) {
+    const staked = matchOfRoom(code) !== undefined && !!o.stakes;
+    if (staked && over.has(code)) {
+      ws.send("sover");
+      ws.close(4003);
+      return;
+    }
+    if (role === "guest" && !room?.host && !room?.gone?.size) {
       ws.send("snohost");
       ws.close(4002);
       return;
@@ -422,10 +525,17 @@ export function createFight(o: FightOptions) {
       room = { addr: {}, code };
       rooms.set(code, room);
     }
+    const rejoin = !!(staked && room.started);
     if (room[role]) {
-      ws.send("sfull");
-      ws.close(4001);
-      return;
+      if (!rejoin) {
+        ws.send("sfull");
+        ws.close(4001);
+        return;
+      }
+      // the same player (their signed join was checked) came back before we noticed the old connection died: the new one takes the seat
+      const old = room[role];
+      room[role] = ws;
+      old?.terminate();
     }
     room[role] = ws;
     room.addr[role] = addr;
@@ -437,6 +547,7 @@ export function createFight(o: FightOptions) {
       t.last = arrived;
       t.n++;
       const text = raw.toString();
+      if (text === 'c{"t":"bye"}') mine.byeBy = role; // "leave match": a deliberate walk-out
       mine.log?.append(role === "host" ? HOST : GUEST, text, now()); // recorded before it is forwarded, on the server's clock
       peer()?.send(text);
     });
@@ -444,6 +555,11 @@ export function createFight(o: FightOptions) {
       const r = rooms.get(code);
       if (!r || r[role] !== ws) return;
       r[role] = undefined;
+      if (staked && r.started) {
+        if (r.byeBy === role) return finish(r, `${role} left`); // pressed "leave match": no waiting
+        (r.gone ??= new Set()).add(role); // a dropped connection: the match pauses
+        return pauseCheck(r);
+      }
       closeRecord(r, `${role} left`);
       const other = role === "host" ? r.guest : r.host;
       if (other && other.readyState === other.OPEN) other.send("sleft");
@@ -456,7 +572,13 @@ export function createFight(o: FightOptions) {
         other?.close(1000);
       }
     });
+    if (staked && room.started) {
+      room.gone?.delete(role); // back after a drop: no new match, the old one resumes
+      pauseCheck(room);
+      return;
+    }
     if (room.host && room.guest) {
+      if (staked) room.started = true;
       room.host.send("sready");
       room.guest.send("sready");
       const pair = room;
@@ -534,7 +656,7 @@ export function createFight(o: FightOptions) {
       clearInterval(timer);
       for (const ws of wss.clients) ws.terminate();
       wss.close();
-      for (const r of rooms.values()) clearInterval(r.stats);
+      for (const r of rooms.values()) { clearInterval(r.stats); clearTimeout(r.timer); }
       rooms.clear();
     },
   };

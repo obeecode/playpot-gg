@@ -9,7 +9,7 @@ import { WebSocket } from "ws";
 import { createFight, FIGHT_PREFIX, type Fight } from "./fight.ts";
 import { joinMessage, type FightReplay } from "./fightLog.ts";
 import {
-  MIN_PLAYED_FRAMES, OUTCOME_P1, OUTCOME_P2, OUTCOME_VOID, decideOutcome, fightDomain, fightResultDigest, matchOfRoom, roomForMatch,
+  MIN_PLAYED_FRAMES, OUTCOME_P1, OUTCOME_P2, OUTCOME_VOID, OUTCOME_P1_DEFAULT, OUTCOME_P2_DEFAULT, decideOutcome, fightDomain, fightResultDigest, matchOfRoom, roomForMatch,
   type FightStakes, type StakedMatch,
 } from "./fightSettle.ts";
 
@@ -29,10 +29,10 @@ describe("the interim rules for deciding an outcome", () => {
   });
   it("a player who leaves a match that has really started forfeits it", () => {
     const unfinished = { finished: false, winner: null } as Partial<FightReplay>;
-    assert.equal(decideOutcome(replay({ ...unfinished, rounds: 2, score: [0, 0], confirmedFrame: 10 }), "guest left").outcome, OUTCOME_P1); // a round was finished
-    assert.equal(decideOutcome(replay({ ...unfinished, rounds: 1, score: [1, 0], confirmedFrame: 50 }), "host left").outcome, OUTCOME_P2); // a point was scored
-    assert.equal(decideOutcome(replay({ ...unfinished, rounds: 1, score: [0, 0], confirmedFrame: MIN_PLAYED_FRAMES }), "host left").outcome, OUTCOME_P2); // ten seconds of fighting
-    assert.match(decideOutcome(replay({ ...unfinished, rounds: 2 }), "guest left").reason, /forfeit/);
+    assert.equal(decideOutcome(replay({ ...unfinished, rounds: 2, score: [0, 0], confirmedFrame: 10 }), "guest left").outcome, OUTCOME_P2_DEFAULT); // a round was finished
+    assert.equal(decideOutcome(replay({ ...unfinished, rounds: 1, score: [1, 0], confirmedFrame: 50 }), "host left").outcome, OUTCOME_P1_DEFAULT); // a point was scored
+    assert.equal(decideOutcome(replay({ ...unfinished, rounds: 1, score: [0, 0], confirmedFrame: MIN_PLAYED_FRAMES }), "host left").outcome, OUTCOME_P1_DEFAULT); // ten seconds of fighting
+    assert.match(decideOutcome(replay({ ...unfinished, rounds: 2 }), "guest left").reason, /default/);
   });
   it("a player who leaves before the match got going only voids it", () => {
     const early = replay({ finished: false, winner: null, rounds: 1, score: [0, 0], confirmedFrame: MIN_PLAYED_FRAMES - 1, stampsChecked: 0 });
@@ -40,6 +40,7 @@ describe("the interim rules for deciding an outcome", () => {
     assert.equal(decideOutcome(early, "host left").outcome, OUTCOME_VOID);
   });
   it("an unfinished match that was not left by anyone, or an unknown reason, is refunded", () => {
+    assert.equal(decideOutcome(replay({ finished: false, winner: null, rounds: 2 }), "both left").outcome, OUTCOME_VOID); // both gone: refund
     assert.equal(decideOutcome(replay({ finished: false, winner: null, rounds: 2 }), "closed").outcome, OUTCOME_VOID);
     assert.equal(decideOutcome(replay({ finished: true, winner: "host", stampsChecked: 0 }), "closed").outcome, OUTCOME_VOID); // nothing was checked
   });
@@ -75,6 +76,7 @@ const stranger = privateKeyToAccount(generatePrivateKey());
 const matches = new Map<bigint, StakedMatch>();
 const settled: Array<{ matchId: bigint; outcome: number; record: string; p1Score: number; p2Score: number }> = [];
 let failSettle = false;
+const settledFor = (id: bigint) => settled.find((x) => x.matchId === id);
 const stakes: FightStakes = {
   match: async (id) => matches.get(id),
   settle: async (a) => {
@@ -95,7 +97,7 @@ before(async () => {
   mkdirSync(join(ref, "TEMP_REF__site"), { recursive: true });
   mkdirSync(join(ref, "TEMP_REF__assets"), { recursive: true });
   writeFileSync(join(game, "fork-core", "src", "main.ws1.js"), "x");
-  fight = createFight({ gameDir: game, refDir: ref, referee, logDir: join(root, "logs"), keepAliveMs: 60_000, statsMs: 60_000, log: (l) => logged.push(l), verify: true, replay: async () => nextReplay, stakes });
+  fight = createFight({ gameDir: game, refDir: ref, referee, logDir: join(root, "logs"), keepAliveMs: 60_000, statsMs: 60_000, log: (l) => logged.push(l), verify: true, replay: async () => nextReplay, stakes, graceMs: 120, settleRetryMs: 1 });
   server = createServer((req, res) => {
     const u = new URL(req.url ?? "/", "http://x");
     if (!fight.http(req, res, u.pathname, u.search)) res.writeHead(404).end();
@@ -168,18 +170,19 @@ describe("staked rooms", () => {
     await until(() => g.got.includes("sready"));
     h.ws.send("r1:1|1|i2$|");
     await until(() => g.got.includes("r1:1|1|i2$|"));
+    g.ws.send('c{"t":"bye"}');
     g.ws.close();
-    await until(() => settled.length === 1);
-    assert.equal(settled[0].matchId, 3n);
-    assert.equal(settled[0].outcome, OUTCOME_P2);
-    assert.deepEqual([settled[0].p1Score, settled[0].p2Score], [1, 2]);
-    assert.match(settled[0].record, /^0x[0-9a-f]{64}$/);
+    await until(() => !!settledFor(3n));
+    assert.equal(settledFor(3n)!.matchId, 3n);
+    assert.equal(settledFor(3n)!.outcome, OUTCOME_P2);
+    assert.deepEqual([settledFor(3n)!.p1Score, settledFor(3n)!.p2Score], [1, 2]);
+    assert.match(settledFor(3n)!.record, /^0x[0-9a-f]{64}$/);
     h.ws.close();
   });
-  it("turn a mid-match leave into a forfeit, and an early leave into a refund", async () => {
+  it("turn a deliberate mid-match leave into a default, and an early leave into a refund", async () => {
     for (const [id, leaver, rep, expected] of [
-      [4n, "guest", replay({ finished: false, winner: null, rounds: 2, score: [1, 0], stampsChecked: 20 }), OUTCOME_P1],
-      [5n, "host", replay({ finished: false, winner: null, rounds: 2, score: [1, 0], stampsChecked: 20 }), OUTCOME_P2],
+      [4n, "guest", replay({ finished: false, winner: null, rounds: 2, score: [1, 0], stampsChecked: 20 }), OUTCOME_P2_DEFAULT],
+      [5n, "host", replay({ finished: false, winner: null, rounds: 2, score: [1, 0], stampsChecked: 20 }), OUTCOME_P1_DEFAULT],
       [6n, "guest", replay({ finished: false, winner: null, rounds: 1, score: [0, 0], confirmedFrame: 30, stampsChecked: 0 }), OUTCOME_VOID],
     ] as const) {
       addMatch(id);
@@ -191,9 +194,10 @@ describe("staked rooms", () => {
       await until(() => g.got.includes("sready"));
       h.ws.send("r1:1|1|i2$|");
       await until(() => g.got.includes("r1:1|1|i2$|"));
+      (leaver === "guest" ? g : h).ws.send('c{"t":"bye"}');
       (leaver === "guest" ? g : h).ws.close();
-      await until(() => settled.length === 1);
-      assert.equal(settled[0].outcome, expected, `match ${id}`);
+      await until(() => !!settledFor(id));
+      assert.equal(settledFor(id)!.outcome, expected, `match ${id}`);
       h.ws.close();
       g.ws.close();
     }
@@ -208,9 +212,82 @@ describe("staked rooms", () => {
     await until(() => g.got.includes("sready"));
     h.ws.send("r1:1|1|i2$|");
     await until(() => g.got.includes("r1:1|1|i2$|"));
+    g.ws.send('c{"t":"bye"}');
     g.ws.close();
     await until(() => logged.some((l) => l.includes("could not settle match 7") && l.includes("the node is down")));
     failSettle = false;
+    h.ws.close();
+  });
+  it("a dropped player who comes back within a window resumes the same match", async () => {
+    addMatch(8n);
+    const room = roomForMatch(8n);
+    settled.length = 0;
+    const h = await open(room, "host", await joinSig(k1, room, "host"));
+    const g = await open(room, "guest", await joinSig(k2, room, "guest"));
+    await until(() => g.got.includes("sready"));
+    h.ws.send("r1:1|1|i2$|");
+    await until(() => g.got.includes("r1:1|1|i2$|"));
+    g.ws.close(); // the connection dropped: no "bye"
+    await until(() => h.got.some((m) => m.startsWith("spause:1:")));
+    assert.ok(!h.got.includes("sleft"), "the host is not told the match is over");
+    const g2 = await open(room, "guest", await joinSig(k2, room, "guest"));
+    assert.equal(g2.status, undefined);
+    await until(() => h.got.includes("sresume") && g2.got.includes("sresume"));
+    assert.ok(!g2.got.includes("sready"), "no new match starts");
+    h.ws.send("r1:2|2|i3$|");
+    await until(() => g2.got.includes("r1:2|2|i3$|"));
+    assert.equal(settledFor(8n), undefined);
+    h.ws.send('c{"t":"bye"}');
+    h.ws.close();
+    g2.ws.close();
+  });
+  it("a player who stays gone through three windows defaults the match", async () => {
+    addMatch(9n);
+    const room = roomForMatch(9n);
+    nextReplay = replay({ finished: false, winner: null, rounds: 2, score: [1, 0], stampsChecked: 20 });
+    settled.length = 0;
+    const h = await open(room, "host", await joinSig(k1, room, "host"));
+    const g = await open(room, "guest", await joinSig(k2, room, "guest"));
+    await until(() => g.got.includes("sready"));
+    h.ws.send("r1:1|1|i2$|");
+    await until(() => g.got.includes("r1:1|1|i2$|"));
+    g.ws.close();
+    await until(() => !!settledFor(9n));
+    assert.equal(settledFor(9n)!.outcome, OUTCOME_P2_DEFAULT);
+    assert.deepEqual(h.got.filter((m) => m.startsWith("spause:")).map((m) => m.split(":")[1]), ["1", "2", "3"]);
+    await until(() => h.got.includes("sleft"));
+    // the room is closed for good: coming back now is refused, even before the chain shows the result
+    const late = await open(room, "guest", await joinSig(k2, room, "guest"));
+    await until(() => late.got.includes("sover") || late.status !== undefined);
+    h.ws.close();
+  });
+  it("if both players are gone, nobody is at fault: the match is refunded", async () => {
+    addMatch(10n);
+    const room = roomForMatch(10n);
+    nextReplay = replay({ finished: false, winner: null, rounds: 2, score: [1, 0], stampsChecked: 20 });
+    settled.length = 0;
+    const h = await open(room, "host", await joinSig(k1, room, "host"));
+    const g = await open(room, "guest", await joinSig(k2, room, "guest"));
+    await until(() => g.got.includes("sready"));
+    h.ws.send("r1:1|1|i2$|");
+    await until(() => g.got.includes("r1:1|1|i2$|"));
+    g.ws.close();
+    h.ws.close();
+    await until(() => !!settledFor(10n));
+    assert.equal(settledFor(10n)!.outcome, OUTCOME_VOID);
+  });
+  it("a match that ends before any play is refunded and closed on the chain", async () => {
+    addMatch(11n);
+    const room = roomForMatch(11n);
+    nextReplay = replay({ finished: false, winner: null, rounds: 0, score: [0, 0], confirmedFrame: 5, stampsChecked: 0 });
+    settled.length = 0;
+    const h = await open(room, "host", await joinSig(k1, room, "host"));
+    const g = await open(room, "guest", await joinSig(k2, room, "guest"));
+    await until(() => g.got.includes("sready"));
+    g.ws.send('c{"t":"bye"}');
+    g.ws.close();
+    await until(() => !!settledFor(11n));
+    assert.equal(settledFor(11n)!.outcome, OUTCOME_VOID);
     h.ws.close();
   });
 });

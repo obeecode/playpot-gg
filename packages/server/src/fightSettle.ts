@@ -11,7 +11,9 @@ import type { LobbyReader, RawOffer } from "./fightLobby.ts";
 export const OUTCOME_P1 = 1; // the host (player 1, the offer's creator) wins
 export const OUTCOME_P2 = 2; // the guest (player 2, the challenger) wins
 export const OUTCOME_VOID = 3; // both stakes back, no rake
-export type FightOutcome = typeof OUTCOME_P1 | typeof OUTCOME_P2 | typeof OUTCOME_VOID;
+export const OUTCOME_P1_DEFAULT = 4; // the host walked out: the stake they lose (if the offer set a penalty) goes to the guest
+export const OUTCOME_P2_DEFAULT = 5; // the guest walked out
+export type FightOutcome = typeof OUTCOME_P1 | typeof OUTCOME_P2 | typeof OUTCOME_VOID | typeof OUTCOME_P1_DEFAULT | typeof OUTCOME_P2_DEFAULT;
 
 /** A player who leaves a match that has really started forfeits it. Before this much play, a leaver just voids the match. */
 export const MIN_PLAYED_FRAMES = 600; // ten seconds of fighting, or a whole round finished
@@ -27,7 +29,7 @@ export interface Decision {
  *  2. A replay that disagrees with a state hash a client reported is voided: both stakes come back and the details are kept for
  *     review. (Naming the liar automatically comes later, once the replay has been soaked on many matches.)
  *  3. An unfinished match where one player left after real play (at least a round finished or ten seconds of fighting) is a
- *     forfeit: the player who stayed wins.
+ *     default by that player: the offer's walk-out penalty applies (none: both refunded; 25%: see FightEscrow._finish).
  *  4. Anything else is voided.
  */
 export function decideOutcome(replay: FightReplay & { confirmedFrame?: number }, closedReason: string): Decision {
@@ -36,9 +38,11 @@ export function decideOutcome(replay: FightReplay & { confirmedFrame?: number },
   if (replay.finished && replay.winner && replay.stampsChecked > 0) {
     return { outcome: replay.winner === "host" ? OUTCOME_P1 : OUTCOME_P2, reason: "completed" };
   }
+  if (/^both left/.test(closedReason)) return { outcome: OUTCOME_VOID, reason: "both players were gone: refunded" };
   const leaver = /^(host|guest) left/.exec(closedReason)?.[1];
   const played = replay.rounds >= 2 || replay.score[0] + replay.score[1] > 0 || (replay.confirmedFrame ?? 0) >= MIN_PLAYED_FRAMES;
-  if (leaver && played) return { outcome: leaver === "host" ? OUTCOME_P2 : OUTCOME_P1, reason: `forfeit: the ${leaver} left an unfinished match` };
+  // Walking out of a started match is a default, not a win for the other player: the offer's penalty (none, or 25% of the stake) decides what moves.
+  if (leaver && played) return { outcome: leaver === "host" ? OUTCOME_P1_DEFAULT : OUTCOME_P2_DEFAULT, reason: `default: the ${leaver} left an unfinished match` };
   return { outcome: OUTCOME_VOID, reason: leaver ? `the ${leaver} left before the match got going: refunded` : "the match did not finish: refunded" };
 }
 
