@@ -79,8 +79,8 @@ try {
   const matchKeyA = privateKeyToAccount(generatePrivateKey()).address, matchKeyB = privateKeyToAccount(generatePrivateKey()).address;
   const salt = (): Hex => `0x${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex")}`;
   const offerMsg = { creator: alice.address, stake: STAKE, expiry: BigInt(Math.floor(Date.now() / 1000) + 3600), sessionKey: matchKeyA, salt: salt() };
-  const offerSig = await aliceKey.signTypedData(boardOffer({ chainId: cfg.chainId, escrow, creator: alice.address, stake: STAKE, expiry: offerMsg.expiry, sessionKey: matchKeyA, salt: offerMsg.salt }) as never);
-  const posted = await board.offer({ creator: alice.address, stake: STAKE.toString(), expiry: offerMsg.expiry.toString(), sessionKey: matchKeyA, salt: offerMsg.salt, signature: offerSig }, "1.1.1.1");
+  const offerSig = await aliceKey.signTypedData(boardOffer({ chainId: cfg.chainId, escrow, creator: alice.address, stake: STAKE, expiry: offerMsg.expiry, sessionKey: matchKeyA, salt: offerMsg.salt, penaltyBps: 2500 }) as never);
+  const posted = await board.offer({ creator: alice.address, stake: STAKE.toString(), expiry: offerMsg.expiry.toString(), sessionKey: matchKeyA, salt: offerMsg.salt, penaltyBps: 2500, signature: offerSig }, "1.1.1.1");
   check(posted.status === 200, `posting an offer with the session key${posted.status === 200 ? "" : ` (${JSON.stringify(posted.body)})`}`);
   const id = posted.body.id as Hex;
   const accMsg = { offerId: id, challenger: bob.address, sessionKey: matchKeyB, salt: salt() };
@@ -89,7 +89,7 @@ try {
   check(accepted.status === 200 && accepted.body.mode === "session", `accepting with the session key puts the match in session mode${accepted.status === 200 ? "" : ` (${JSON.stringify(accepted.body)})`}`);
 
   const terms = (board.get(id) as { terms: Record<string, string> }).terms;
-  const typedFor = () => startSessionTyped({ chainId: cfg.chainId, escrow, terms: { creator: terms.creator as Address, challenger: terms.challenger as Address, creatorKey: terms.creatorKey as Address, challengerKey: terms.challengerKey as Address, stake: BigInt(terms.stake), validBefore: BigInt(terms.validBefore), salt: terms.salt as Hex } });
+  const typedFor = () => startSessionTyped({ chainId: cfg.chainId, escrow, terms: { creator: terms.creator as Address, challenger: terms.challenger as Address, creatorKey: terms.creatorKey as Address, challengerKey: terms.challengerKey as Address, stake: BigInt(terms.stake), validBefore: BigInt(terms.validBefore), salt: terms.salt as Hex, penaltyBps: Number(terms.penaltyBps) } });
   const aliceStart = await aliceKey.signTypedData(typedFor() as never);
   const bobStart = await bobKey.signTypedData(typedFor() as never);
   const balBefore = (a: Address) => pub.readContract({ address: token, abi: testTokenAbi, functionName: "balanceOf", args: [a] } as never) as Promise<bigint>;
