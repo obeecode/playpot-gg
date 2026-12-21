@@ -73,7 +73,7 @@ for (const a of [alice, bob]) {
   await send(a, token, testTokenAbi, "mint", [a.address, 1_000_000_000n]);
   await send(a, token, testTokenAbi, "approve", [fightEscrow, 2n ** 256n - 1n]);
 }
-const server = await startServer({ rpcUrl: rpc, escrow, refereePk: KEY.referee, port: 0, dataDir, resultWaitMs: 1000, fight: env.options, fightEscrow });
+const server = await startServer({ rpcUrl: rpc, escrow, refereePk: KEY.referee, port: 0, dataDir, resultWaitMs: 1000, fight: { ...env.options, graceMs: 3000 }, fightEscrow });
 const base = `http://127.0.0.1:${server.port}`;
 console.log(`chain ${rpc}, FightEscrow ${fightEscrow}, server ${base}`);
 
@@ -102,7 +102,7 @@ async function newMatch() {
   return { id, k1, k2 };
 }
 
-async function play(label: string, seed: number, ending: "to the end" | "host walks out") {
+async function play(label: string, seed: number, ending: "to the end" | "host walks out", dropAt = 0) {
   console.log(`\n== ${label}`);
   const aliceBefore = await balance(alice.address), bobBefore = await balance(bob.address), treasuryBefore = await claimable(TREASURY);
   const { id, k1, k2 } = await newMatch();
@@ -145,6 +145,7 @@ async function play(label: string, seed: number, ending: "to the end" | "host wa
   const t0 = Date.now();
   const limit = ending === "to the end" ? 240_000 : 28_000;
   let over = false;
+  let dropped = dropAt === 0;
   while (!over && Date.now() - t0 < limit) {
     for (const [i, p, r] of [[0, host, r1], [1, guest, r2]] as const) {
       for (const k of keys) {
@@ -152,6 +153,15 @@ async function play(label: string, seed: number, ending: "to the end" | "host wa
         if (want && !held[i].has(k)) { held[i].add(k); await p.keyboard.down(k); }
         else if (!want && held[i].has(k)) { held[i].delete(k); await p.keyboard.up(k); }
       }
+    }
+    if (!dropped && Date.now() - t0 > dropAt) {
+      dropped = true;
+      // the guest's connection breaks mid-match (the page stays open, as on a wifi blip)
+      await guest.evaluate("__fc.NET.ws.close()");
+      const seen = await until("the host to see the pause", async () => !!(await host.evaluate("!!__fc.NET.pauseInfo")), 15_000);
+      check(seen, "the player who stayed is told the opponent disconnected");
+      const back = await until("both players to resume", async () => !(await host.evaluate("!!__fc.NET.pauseInfo")) && !(await guest.evaluate("!!__fc.NET.recon")), 30_000);
+      check(back, "the dropped player reconnected and the same match resumed");
     }
     await host.waitForTimeout(130);
     over = (await host.evaluate("__fc.CM.phase")) === "over" && (await guest.evaluate("__fc.CM.phase")) === "over";
@@ -165,20 +175,27 @@ async function play(label: string, seed: number, ending: "to the end" | "host wa
   check(proposed, "the server replayed the record and submitted the result to FightEscrow");
   const m = await matchOf(id);
   const [h, g] = score.split("-").map(Number);
-  const wantOutcome = ending === "to the end" ? (h > g ? 1 : 2) : 2; // the guest wins when the host walks out of a started match
-  check(m.outcome === wantOutcome, `the chain holds outcome ${m.outcome} (${["", "host wins", "guest wins", "void"][m.outcome]}), expected ${wantOutcome}`);
+  const wantOutcome = ending === "to the end" ? (h > g ? 1 : 2) : 4; // walking out of a started match is a default (no penalty set on this offer: both stakes come back)
+  check(m.outcome === wantOutcome, `the chain holds outcome ${m.outcome} (${["", "host wins", "guest wins", "void", "host defaulted", "guest defaulted"][m.outcome]}), expected ${wantOutcome}`);
   if (ending === "to the end") check(Number(m.p1Score) === h && Number(m.p2Score) === g, `with the score the clients saw (${m.p1Score}-${m.p2Score})`);
   const settled = await until("the challenge window to end and the server to finalize", async () => (await matchOf(id)).status === 4, 120_000);
   check(settled, "the server finalized it after the challenge window");
 
+  if (wantOutcome === 4) {
+    check((await claimable(alice.address)) === STAKE && (await claimable(bob.address)) === STAKE, "no penalty was set, so both players have their whole stake to claim");
+    check((await claimable(TREASURY)) === treasuryBefore, "the treasury takes nothing from a walk-out with no penalty");
+    await send(alice, fightEscrow, fightEscrowAbi, "claim", []);
+    await send(bob, fightEscrow, fightEscrowAbi, "claim", []);
+    check((await balance(alice.address)) === aliceBefore && (await balance(bob.address)) === bobBefore, "both wallets are exactly where they started");
+  }
   const winner = wantOutcome === 1 ? alice : bob, loser = wantOutcome === 1 ? bob : alice;
   const pot = STAKE * 2n, rake = (pot * RAKE_BPS) / 10_000n;
-  check((await claimable(winner.address)) === pot - rake, `the winner has ${(pot - rake) / 1_000_000n} tokens to claim`);
-  check((await claimable(TREASURY)) - treasuryBefore === rake, "the treasury has the rake");
-  await send(winner, fightEscrow, fightEscrowAbi, "claim", []);
+  if (wantOutcome !== 4) check((await claimable(winner.address)) === pot - rake, `the winner has ${(pot - rake) / 1_000_000n} tokens to claim`);
+  if (wantOutcome !== 4) check((await claimable(TREASURY)) - treasuryBefore === rake, "the treasury has the rake");
+  if (wantOutcome !== 4) await send(winner, fightEscrow, fightEscrowAbi, "claim", []);
   const gain = (await balance(winner.address)) - (winner === alice ? aliceBefore : bobBefore);
   const loss = (loser === alice ? aliceBefore : bobBefore) - (await balance(loser.address));
-  check(gain === pot - rake - STAKE && loss === STAKE, `winner nets +${gain / 1_000_000n}, loser nets -${loss / 1_000_000n} (stake ${STAKE / 1_000_000n}, rake ${rake / 1_000_000n})`);
+  if (wantOutcome !== 4) check(gain === pot - rake - STAKE && loss === STAKE, `winner nets +${gain / 1_000_000n}, loser nets -${loss / 1_000_000n} (stake ${STAKE / 1_000_000n}, rake ${rake / 1_000_000n})`);
   await host.close().catch(() => {});
   await guest.close().catch(() => {});
   // the room is closed for good once the match has settled
@@ -191,7 +208,7 @@ async function play(label: string, seed: number, ending: "to the end" | "host wa
 }
 
 try {
-  await play("a match played to the end", 5, "to the end");
+  await play("a match played to the end, with the guest's connection dropping and coming back", 5, "to the end", 12_000);
   await play("the host walks out of a started match", 21, "host walks out");
 } finally {
   await browser.close();

@@ -111,9 +111,48 @@ export function createFight(o: FightOptions) {
     res.end(b);
   }
 
+  /**
+   * Pause and resume for staked matches, added to the game as it is served (so the game's own files stay as they are). A dropped connection
+   * used to throw both players back to the loadout screen. Now: the player whose link broke keeps the match on screen and keeps trying to
+   * reconnect; the other player sees "opponent disconnected" while the server runs its 40-second windows (see pauseCheck). If any
+   * expected piece of the game's code is missing, that piece is skipped and logged, and the game behaves as it did before.
+   */
+  const PAUSE_PATCH: Array<[string, string]> = [
+    ["  open(role, room) {", "  open(role, room, resume) {"],
+    ['this.reset(); this.host = role == "host";', 'if (!resume) this.reset(); this.host = role == "host";'],
+    ["  reset() {\n", "  reset() { this.recon = null; this.pauseInfo = null;\n"],
+    ['else if (s == "sleft") this.lost("opponent disconnected");', 'else if (s == "sleft") { this.recon = null; this.lost("opponent disconnected"); } else if (s == "sresume") this.resumed(); else if (s.slice(0, 6) == "spause") this.paused(s); else if (s == "sover") { this.recon = null; this.lost("this match is already over"); }'],
+    ["ws.onerror = () => { if (this.ws === ws) this.fail(", "ws.onerror = () => { if (this.ws === ws && !this.recon) this.fail("],
+    ['ws.onclose = () => { if (this.ws === ws) this.lost("connection to the game server closed"); };', 'ws.onclose = () => { if (this.ws !== ws) return; if (this.active && CM.mode == "match") this.reconnect(role, room); else this.lost("connection to the game server closed"); };'],
+    ['  leave() { this.send({ t: "bye" }); this.lost("disconnected"); },',
+     '  leave() { this.send({ t: "bye" }); this.lost("disconnected"); },\n' +
+     '  recon: null, pauseInfo: null,\n' +
+     '  // our own link broke mid-match: keep the match on screen and try again for a little over three 40-second windows\n' +
+     '  reconnect(role, room) {\n' +
+     '    if (!this.recon) { this.recon = { until: Date.now() + 130000 }; this.pauseInfo = { me: true, at: Date.now() }; CM.showBanner("CONNECTION LOST", "reconnecting. Keep this page open."); }\n' +
+     '    if (Date.now() > this.recon.until) { this.recon = null; this.pauseInfo = null; this.lost("connection to the game server closed"); return; }\n' +
+     '    setTimeout(() => { if (this.recon) this.open(role, room, true); }, 1500);\n' +
+     '  },\n' +
+     '  paused(s) { const a = s.split(":"); this.pauseInfo = { me: false, strike: +a[1], secs: +a[2], at: Date.now() }; CM.showBanner("OPPONENT DISCONNECTED", "waiting for them to rejoin: window " + a[1] + " of 3 (" + a[2] + " s each)"); },\n' +
+     '  resumed() { this.recon = null; this.pauseInfo = null; CM.hideBanner(); },'],
+  ];
+  const patchPause = (src: string): string => {
+    let out = src;
+    for (const [from, to] of PAUSE_PATCH) {
+      if (!out.includes(from)) {
+        if (!pauseWarned) log(`[fight] pause/resume patch skipped a piece (the game's code differs): ${from.slice(0, 60)}`);
+        continue;
+      }
+      out = out.split(from).join(to);
+    }
+    pauseWarned = true;
+    return out;
+  };
+  let pauseWarned = false;
+
   /** The fork's main script, pointed at this server and this path instead of the original backend. */
   function forkMain(origin: string, wsOrigin: string): string {
-    return readFileSync(mainPath, "utf8")
+    return patchPause(readFileSync(mainPath, "utf8"))
       .split("https://be.counterpicklabs.com").join(origin + FIGHT_PREFIX)
       .split("wss://be.counterpicklabs.com").join(wsOrigin + FIGHT_PREFIX)
       .split('location.host + "/ws?room="').join(`location.host + "${FIGHT_WS_PATH}?room="`)
