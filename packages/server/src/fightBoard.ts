@@ -18,6 +18,8 @@ interface Stored {
   expiry: number;
   sessionKey: Address;
   salt: Hex;
+  /** What a player who walks out of the match loses, in basis points of their stake: 0 (both stakes back) or 2500. Signed by the poster inside the offer. */
+  penaltyBps?: number;
   sig: Hex;
   status: BoardStatus;
   createdAt: number;
@@ -78,6 +80,7 @@ export const BOARD_OFFER_TYPES = {
     { name: "expiry", type: "uint64" },
     { name: "sessionKey", type: "address" },
     { name: "salt", type: "bytes32" },
+    { name: "penaltyBps", type: "uint16" },
   ],
 } as const;
 export const BOARD_ACCEPT_TYPES = {
@@ -114,21 +117,22 @@ export const START_SESSION_TYPES = {
     { name: "challengerKey", type: "address" },
     { name: "validBefore", type: "uint64" },
     { name: "salt", type: "bytes32" },
+    { name: "penaltyBps", type: "uint16" },
   ],
 } as const;
 export const escrowDomain = (chainId: number, escrow: Address) => ({ name: "PlayPotFight", version: "1", chainId, verifyingContract: escrow });
 export const boardDomain = (chainId: number, escrow: Address) => ({ name: "PlayPot Fight Board", version: "1", chainId, verifyingContract: escrow });
 
 export const START_INTENT_TYPEHASH = keccak256(
-  toBytes("PlayPotFightStart(address escrow,address creator,address challenger,uint256 stake,address creatorKey,address challengerKey,uint64 validBefore,bytes32 salt)"),
+  toBytes("PlayPotFightStart(address escrow,address creator,address challenger,uint256 stake,address creatorKey,address challengerKey,uint64 validBefore,bytes32 salt,uint16 penaltyBps)"),
 );
-export interface StartTerms { creator: Address; challenger: Address; creatorKey: Address; challengerKey: Address; stake: bigint; validBefore: bigint; salt: Hex }
+export interface StartTerms { creator: Address; challenger: Address; creatorKey: Address; challengerKey: Address; stake: bigint; validBefore: bigint; salt: Hex; penaltyBps: number }
 /** The nonce both USDC authorizations must carry: the same value FightEscrow.startNonce computes. */
 export const startNonce = (escrow: Address, t: StartTerms): Hex =>
   keccak256(
     encodeAbiParameters(
-      [{ type: "bytes32" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "uint256" }, { type: "address" }, { type: "address" }, { type: "uint64" }, { type: "bytes32" }],
-      [START_INTENT_TYPEHASH, escrow, t.creator, t.challenger, t.stake, t.creatorKey, t.challengerKey, t.validBefore, t.salt],
+      [{ type: "bytes32" }, { type: "address" }, { type: "address" }, { type: "address" }, { type: "uint256" }, { type: "address" }, { type: "address" }, { type: "uint64" }, { type: "bytes32" }, { type: "uint16" }],
+      [START_INTENT_TYPEHASH, escrow, t.creator, t.challenger, t.stake, t.creatorKey, t.challengerKey, t.validBefore, t.salt, t.penaltyBps],
     ),
   );
 
@@ -239,6 +243,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       expiry: s.expiry,
       sessionKey: s.sessionKey,
       salt: s.salt,
+      penaltyBps: s.penaltyBps ?? 0,
       challenger: s.challenger,
       challengerKey: s.challengerKey,
       startBy: s.validBefore,
@@ -253,7 +258,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
   };
   const termsOf = (s: Stored): StartTerms | undefined =>
     s.challenger && s.challengerKey && s.validBefore !== undefined && s.acceptSalt
-      ? { creator: s.creator, challenger: s.challenger, creatorKey: s.sessionKey, challengerKey: s.challengerKey, stake: BigInt(s.stake), validBefore: BigInt(s.validBefore), salt: keccak256(concat([s.id, s.acceptSalt])) }
+      ? { creator: s.creator, challenger: s.challenger, creatorKey: s.sessionKey, challengerKey: s.challengerKey, stake: BigInt(s.stake), validBefore: BigInt(s.validBefore), salt: keccak256(concat([s.id, s.acceptSalt])), penaltyBps: s.penaltyBps ?? 0 }
       : undefined;
 
   const throttle = (ip: string, a?: Address): Res | undefined => {
@@ -364,6 +369,9 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       if (!b || typeof b !== "object") return fail(400, "send a JSON object");
       const creator = addr(b.creator), sessionKey = addr(b.sessionKey), stake = num(b.stake), expiry = num(b.expiry), salt = hex(b.salt, 32), sig = hex(b.signature);
       if (!creator || !sessionKey || stake === undefined || expiry === undefined || !salt || !sig) return fail(400, "bad offer");
+      // The penalty for walking out is chosen by the poster and signed with the offer, so the accepting player agrees to exactly it.
+      const penaltyBps = b.penaltyBps === undefined ? 0 : b.penaltyBps;
+      if (penaltyBps !== 0 && penaltyBps !== 2500) return fail(400, "the disconnect penalty must be none or 25%");
       const slow = throttle(ip, creator);
       if (slow) return slow;
       tick();
@@ -373,7 +381,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       if (expiry < BigInt(t + 120) || expiry > BigInt(t + 86_400 + 60)) return fail(422, "an offer must last between 2 minutes and 24 hours");
       if (offers.size >= maxOffers) return fail(503, "the board is full: try again soon");
       if (busy(creator) >= perCreator) return fail(429, `you already have ${perCreator} live offers: withdraw one first`);
-      const message = { creator, stake, expiry, sessionKey, salt };
+      const message = { creator, stake, expiry, sessionKey, salt, penaltyBps };
       const id = hashTypedData({ domain: boardDomain(cfg.chainId, cfg.escrow), types: BOARD_OFFER_TYPES, primaryType: "Offer", message });
       if (offers.has(id)) return fail(409, "that offer is already posted");
       const bad = await authorize(creator, { domain: boardDomain(cfg.chainId, cfg.escrow), types: BOARD_OFFER_TYPES, primaryType: "Offer", message }, sig, b.session, cfg, needSession);
@@ -383,7 +391,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       } catch {
         return fail(502, "the chain did not answer: try again");
       }
-      offers.set(id, { id, creator, stake: stake.toString(), expiry: Number(expiry), sessionKey, salt, sig, status: "open", createdAt: t });
+      offers.set(id, { id, creator, stake: stake.toString(), expiry: Number(expiry), sessionKey, salt, penaltyBps, sig, status: "open", createdAt: t });
       save();
       log(`board: offer ${id} by ${creator}`);
       return ok({ id });

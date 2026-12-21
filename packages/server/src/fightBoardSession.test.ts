@@ -41,7 +41,7 @@ const both = (s: ReturnType<typeof setup>) => {
 
 /** Posts and accepts with the weekly session keys: no wallet signs anything. */
 async function postAndAccept(s: ReturnType<typeof setup>, stake = 10_000_000n) {
-  const message = { creator: alice.address, stake, expiry: BigInt(s.now() + 3600), sessionKey: matchKeyA, salt: rnd() };
+  const message = { creator: alice.address, stake, expiry: BigInt(s.now() + 3600), sessionKey: matchKeyA, salt: rnd(), penaltyBps: 0 };
   const signature = await aliceSess.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_OFFER_TYPES, primaryType: "Offer", message });
   const posted = await s.board.offer({ creator: alice.address, stake: stake.toString(), expiry: message.expiry.toString(), sessionKey: matchKeyA, salt: message.salt, signature }, "1.1.1.1");
   const id = posted.body.id as Hex;
@@ -52,7 +52,7 @@ async function postAndAccept(s: ReturnType<typeof setup>, stake = 10_000_000n) {
 }
 async function startSig(s: ReturnType<typeof setup>, id: Hex, key: typeof aliceSess, over: Partial<{ stake: bigint }> = {}) {
   const v = s.board.get(id) as { terms: { stake: string; validBefore: string; creator: Address; challenger: Address; creatorKey: Address; challengerKey: Address; salt: Hex } };
-  const terms: StartTerms = { ...v.terms, stake: over.stake ?? BigInt(v.terms.stake), validBefore: BigInt(v.terms.validBefore) };
+  const terms: StartTerms = { ...v.terms, stake: over.stake ?? BigInt(v.terms.stake), validBefore: BigInt(v.terms.validBefore), penaltyBps: Number((v.terms as { penaltyBps?: number }).penaltyBps ?? 0) };
   return key.signTypedData({ domain: escrowDomain(CFG.chainId, ESCROW), types: START_SESSION_TYPES, primaryType: "PlayPotFightStartBySession", message: { escrow: ESCROW, ...terms } });
 }
 
@@ -80,7 +80,7 @@ describe("weekly play session on the board", () => {
   it("no weekly session, no play: posting, accepting and starting all ask for one", async () => {
     const s = setup();
     // posting without a session
-    const message = { creator: alice.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: matchKeyA, salt: rnd() };
+    const message = { creator: alice.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: matchKeyA, salt: rnd(), penaltyBps: 0 };
     const sig = await alice.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_OFFER_TYPES, primaryType: "Offer", message });
     const noSession = await s.board.offer({ creator: alice.address, stake: "10000000", expiry: message.expiry.toString(), sessionKey: matchKeyA, salt: message.salt, signature: sig }, "1.1.1.1");
     assert.equal(noSession.status, 403);
@@ -88,7 +88,7 @@ describe("weekly play session on the board", () => {
     assert.equal(noSession.body.who, alice.address);
     // accepting without one, when the poster has one
     s.sessions.set(alice.address.toLowerCase(), live(aliceSess.address));
-    const m2 = { creator: alice.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: matchKeyA, salt: rnd() };
+    const m2 = { creator: alice.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: matchKeyA, salt: rnd(), penaltyBps: 0 };
     const sig2 = await aliceSess.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_OFFER_TYPES, primaryType: "Offer", message: m2 });
     const posted = await s.board.offer({ creator: alice.address, stake: "10000000", expiry: m2.expiry.toString(), sessionKey: matchKeyA, salt: m2.salt, signature: sig2 }, "1.1.1.1");
     assert.equal(posted.status, 200);
@@ -108,7 +108,7 @@ describe("weekly play session on the board", () => {
   it("will not accept an offer whose poster's session has since ended", async () => {
     const s = setup();
     both(s);
-    const m2 = { creator: alice.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: matchKeyA, salt: rnd() };
+    const m2 = { creator: alice.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: matchKeyA, salt: rnd(), penaltyBps: 0 };
     const sig2 = await aliceSess.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_OFFER_TYPES, primaryType: "Offer", message: m2 });
     const posted = await s.board.offer({ creator: alice.address, stake: "10000000", expiry: m2.expiry.toString(), sessionKey: matchKeyA, salt: m2.salt, signature: sig2 }, "1.1.1.1");
     const id = posted.body.id as Hex;
@@ -147,7 +147,7 @@ describe("weekly play session on the board", () => {
   it("an expired session signs nothing: the board asks for the wallet", async () => {
     const s = setup();
     s.sessions.set(alice.address.toLowerCase(), live(aliceSess.address, { expiry: 1_000_000 + 5 }));
-    const message = { creator: alice.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: matchKeyA, salt: rnd() };
+    const message = { creator: alice.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: matchKeyA, salt: rnd(), penaltyBps: 0 };
     const sig = await aliceSess.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_OFFER_TYPES, primaryType: "Offer", message });
     const r = await s.board.offer({ creator: alice.address, stake: "10000000", expiry: message.expiry.toString(), sessionKey: matchKeyA, salt: message.salt, signature: sig }, "1.1.1.1");
     assert.equal(r.status, 403, "once the session has run out the board asks for a new one");

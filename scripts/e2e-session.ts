@@ -82,9 +82,9 @@ try {
   // ---- from here on, no wallet signs anything: the session keys do it all
   const matchKeyA = privateKeyToAccount(generatePrivateKey()).address, matchKeyB = privateKeyToAccount(generatePrivateKey()).address;
   const salt = (): Hex => `0x${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex")}`;
-  const offerMsg = { creator: alice.address, stake: STAKE, expiry: BigInt(Math.floor(Date.now() / 1000) + 3600), sessionKey: matchKeyA, salt: salt() };
+  const offerMsg = { creator: alice.address, stake: STAKE, expiry: BigInt(Math.floor(Date.now() / 1000) + 3600), sessionKey: matchKeyA, salt: salt(), penaltyBps: 2500 };
   const offerSig = await aliceKey.signTypedData({ domain: boardDomain(cfg.chainId, escrow), types: BOARD_OFFER_TYPES, primaryType: "Offer", message: offerMsg });
-  const posted = await board.offer({ creator: alice.address, stake: STAKE.toString(), expiry: offerMsg.expiry.toString(), sessionKey: matchKeyA, salt: offerMsg.salt, signature: offerSig }, "1.1.1.1");
+  const posted = await board.offer({ creator: alice.address, stake: STAKE.toString(), expiry: offerMsg.expiry.toString(), sessionKey: matchKeyA, salt: offerMsg.salt, penaltyBps: 2500, signature: offerSig }, "1.1.1.1");
   check(posted.status === 200, `posting an offer with the session key${posted.status === 200 ? "" : ` (${JSON.stringify(posted.body)})`}`);
   const id = posted.body.id as Hex;
   const accMsg = { offerId: id, challenger: bob.address, sessionKey: matchKeyB, salt: salt() };
@@ -95,7 +95,7 @@ try {
   const terms = (board.get(id) as { terms: Record<string, string> }).terms;
   const typedFor = () => ({
     domain: escrowDomain(cfg.chainId, escrow), types: START_SESSION_TYPES, primaryType: "PlayPotFightStartBySession" as const,
-    message: { escrow, creator: terms.creator as Address, challenger: terms.challenger as Address, stake: BigInt(terms.stake), creatorKey: terms.creatorKey as Address, challengerKey: terms.challengerKey as Address, validBefore: BigInt(terms.validBefore), salt: terms.salt as Hex },
+    message: { escrow, creator: terms.creator as Address, challenger: terms.challenger as Address, stake: BigInt(terms.stake), creatorKey: terms.creatorKey as Address, challengerKey: terms.challengerKey as Address, validBefore: BigInt(terms.validBefore), salt: terms.salt as Hex, penaltyBps: Number(terms.penaltyBps ?? 0) },
   });
   const aliceStart = await aliceKey.signTypedData(typedFor());
   const bobStart = await bobKey.signTypedData(typedFor());
@@ -108,6 +108,7 @@ try {
   check(aBefore - aAfter === STAKE && bBefore - bAfter === STAKE, "each player's stake left their own wallet");
   const m = (await pub.readContract({ address: escrow, abi: fightEscrowAbi, functionName: "getMatch", args: [BigInt(done.body.matchId as string)] } as never)) as { p1: Address; p2: Address; status: number };
   check(m.p1 === alice.address && m.p2 === bob.address && m.status === 1, "the match is active on the chain with the right players");
+  check((m as unknown as { penaltyBps: number }).penaltyBps === 2500, "the 25% walk-out penalty the poster chose is on the chain");
   const st2 = await board.sessionStatus(alice.address);
   check(st2.body.spentToday === STAKE.toString(), "the daily limit counts the stake");
 } catch (e) {

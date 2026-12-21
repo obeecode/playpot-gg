@@ -34,10 +34,10 @@ function setup(over: { balances?: Map<string, bigint>; relay?: (b: unknown) => P
   return { board, relayed, advance: (s: number) => (t += s), now: () => t };
 }
 
-async function post(s: ReturnType<typeof setup>, stake = 10_000_000n, who = alice) {
-  const message = { creator: who.address, stake, expiry: BigInt(s.now() + 3600), sessionKey: keyA, salt: rnd() };
+async function post(s: ReturnType<typeof setup>, stake = 10_000_000n, who = alice, penaltyBps = 0) {
+  const message = { creator: who.address, stake, expiry: BigInt(s.now() + 3600), sessionKey: keyA, salt: rnd(), penaltyBps };
   const signature = await who.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_OFFER_TYPES, primaryType: "Offer", message });
-  const r = await s.board.offer({ creator: who.address, stake: stake.toString(), expiry: message.expiry.toString(), sessionKey: keyA, salt: message.salt, signature }, "1.1.1.1");
+  const r = await s.board.offer({ creator: who.address, stake: stake.toString(), expiry: message.expiry.toString(), sessionKey: keyA, salt: message.salt, penaltyBps, signature }, "1.1.1.1");
   return { r, id: r.body.id as Hex };
 }
 async function accept(s: ReturnType<typeof setup>, id: Hex, who = bob) {
@@ -47,7 +47,7 @@ async function accept(s: ReturnType<typeof setup>, id: Hex, who = bob) {
 }
 async function pay(s: ReturnType<typeof setup>, id: Hex, who: typeof alice, over: Partial<{ stake: bigint; nonce: Hex; validBefore: bigint }> = {}) {
   const v = s.board.get(id) as { terms: { stake: string; validBefore: string; creator: Address; challenger: Address; creatorKey: Address; challengerKey: Address; salt: Hex } };
-  const terms: StartTerms = { ...v.terms, stake: BigInt(v.terms.stake), validBefore: BigInt(v.terms.validBefore) };
+  const terms: StartTerms = { ...v.terms, stake: BigInt(v.terms.stake), validBefore: BigInt(v.terms.validBefore), penaltyBps: Number((v.terms as { penaltyBps?: number }).penaltyBps ?? 0) };
   const message = { from: who.address, to: ESCROW, value: over.stake ?? terms.stake, validAfter: 0n, validBefore: over.validBefore ?? terms.validBefore, nonce: over.nonce ?? startNonce(ESCROW, terms) };
   const signature = await who.signTypedData({ domain: { name: "USDC", version: "2", chainId: CFG.chainId, verifyingContract: TOKEN }, types: RECEIVE, primaryType: "ReceiveWithAuthorization", message });
   return s.board.start({ id, player: who.address, validAfter: "0", signature }, "3.3.3.3");
@@ -84,11 +84,29 @@ describe("offer board", () => {
     assert.equal(s.board.get(id)?.matchId, "9");
   });
 
+  it("carries the poster's walk-out penalty into the signed start terms, and refuses any other choice", async () => {
+    const s = setup();
+    const { r, id } = await post(s, 10_000_000n, alice, 2500);
+    assert.equal(r.status, 200);
+    await accept(s, id);
+    const v = s.board.get(id) as { terms?: { penaltyBps?: number }; penaltyBps?: number };
+    assert.equal(v.penaltyBps, 2500);
+    assert.equal(v.terms?.penaltyBps, 2500);
+    // only "none" or 25% exist in the product
+    const bad = await post(s, 10_000_000n, alice, 1000);
+    assert.equal(bad.r.status, 400);
+    // the choice is inside what the poster signed: a body that claims another penalty than the one signed is refused
+    const message = { creator: alice.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: keyA, salt: rnd(), penaltyBps: 0 };
+    const signature = await alice.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_OFFER_TYPES, primaryType: "Offer", message });
+    const swapped = await s.board.offer({ creator: alice.address, stake: "10000000", expiry: message.expiry.toString(), sessionKey: keyA, salt: message.salt, penaltyBps: 2500, signature }, "7.7.7.7");
+    assert.equal(swapped.status, 422);
+  });
+
   it("refuses bad signatures, wrong amounts, tampered terms and strangers", async () => {
     const s = setup();
     const { id } = await post(s);
     // the offer signed by someone else
-    const message = { creator: alice.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: keyA, salt: rnd() };
+    const message = { creator: alice.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: keyA, salt: rnd(), penaltyBps: 0 };
     const forged = await eve.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_OFFER_TYPES, primaryType: "Offer", message });
     assert.equal((await s.board.offer({ creator: alice.address, stake: "10000000", expiry: message.expiry.toString(), sessionKey: keyA, salt: message.salt, signature: forged }, "9.9.9.9")).status, 422);
     assert.equal((await accept(s, id, alice)).status, 422); // your own offer
@@ -164,7 +182,7 @@ describe("offer board", () => {
       return { owner: owner.address, key, expiry: expiry.toString(), signature };
     };
     const offerBy = async (s: ReturnType<typeof setup>, signer: typeof alice, session: unknown, who = alice) => {
-      const message = { creator: who.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: keyA, salt: rnd() };
+      const message = { creator: who.address, stake: 10_000_000n, expiry: BigInt(s.now() + 3600), sessionKey: keyA, salt: rnd(), penaltyBps: 0 };
       const signature = await signer.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_OFFER_TYPES, primaryType: "Offer", message });
       return s.board.offer({ creator: who.address, stake: "10000000", expiry: message.expiry.toString(), sessionKey: keyA, salt: message.salt, signature, session }, "1.1.1.1");
     };

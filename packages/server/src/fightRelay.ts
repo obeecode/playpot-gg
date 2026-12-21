@@ -106,7 +106,10 @@ export function parseRelayRequest(body: unknown): { call: RelayCall; who: Addres
       const creator = addr(t.creator), challenger = addr(t.challenger), creatorKey = addr(t.creatorKey), challengerKey = addr(t.challengerKey);
       const stake = uint(t.stake), validBefore = uint(t.validBefore, 2n ** 64n - 1n);
       const salt = typeof t.salt === "string" && /^0x[0-9a-fA-F]{64}$/.test(t.salt) ? (t.salt as Hex) : undefined;
-      const terms0 = { creator, challenger, creatorKey, challengerKey, stake, validBefore, salt };
+      // The penalty a player who walks out of the match accepts (basis points of their stake); the contract refuses more than 50%.
+      const penaltyBps = t.penaltyBps === undefined ? 0 : typeof t.penaltyBps === "number" && Number.isInteger(t.penaltyBps) && t.penaltyBps >= 0 && t.penaltyBps <= 5000 ? t.penaltyBps : undefined;
+      if (penaltyBps === undefined) return bad("start");
+      const terms0 = { creator, challenger, creatorKey, challengerKey, stake, validBefore, salt, penaltyBps };
       const ss = b.sessionSigs as Json | undefined;
       if (ss && typeof ss === "object") {
         // both players start with their weekly session keys instead of a payment signature each
@@ -116,7 +119,7 @@ export function parseRelayRequest(body: unknown): { call: RelayCall; who: Addres
       }
       const ca = auth(b.creatorAuth), cha = auth(b.challengerAuth);
       if (!creator || !challenger || !creatorKey || !challengerKey || stake === undefined || validBefore === undefined || !salt || !ca || !cha) return bad("start");
-      const terms = { creator, challenger, creatorKey, challengerKey, stake, validBefore, salt };
+      const terms = terms0;
       return { who: creator, call: { functionName: "startWithAuthorizations", args: [terms, ca, cha] } };
     }
     case "openSession": {
