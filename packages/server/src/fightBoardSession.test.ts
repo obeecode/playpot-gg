@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { verifyTypedData, type Address, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
-  BOARD_ACCEPT_TYPES, BOARD_OFFER_TYPES, START_SESSION_TYPES, boardDomain, createFightBoard, escrowDomain, type BoardChain, type LiveSession, type StartTerms,
+  BOARD_ACCEPT_TYPES, BOARD_OFFER_TYPES, BOARD_WITHDRAW_TYPES, START_SESSION_TYPES, boardDomain, createFightBoard, escrowDomain, type BoardChain, type LiveSession, type StartTerms,
 } from "./fightBoard.ts";
 import type { RelayResult } from "./fightRelay.ts";
 
@@ -166,5 +166,31 @@ describe("weekly play session on the board", () => {
     await s.board.start({ id, player: alice.address, sessionSig: await startSig(s, id, aliceSess) }, "3.3.3.3");
     const ok = await s.board.start({ id, player: bob.address, sessionSig: await startSig(s, id, bobSess) }, "4.4.4.4");
     assert.equal(ok.body.status, "started");
+  });
+  it("a rematch is private to the player it names, short lived, and can be declined", async () => {
+    const s = setup(); both(s);
+    const carolAcct = acct();
+    const message = { creator: alice.address, stake: 10_000_000n, expiry: BigInt(s.now() + 90), sessionKey: matchKeyA, salt: rnd(), penaltyBps: 2500 };
+    const signature = await aliceSess.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_OFFER_TYPES, primaryType: "Offer", message });
+    const body = { creator: alice.address, stake: "10000000", expiry: message.expiry.toString(), sessionKey: matchKeyA, salt: message.salt, penaltyBps: 2500, to: bob.address, signature };
+    const posted = await s.board.offer(body, "1.1.1.1");
+    assert.equal(posted.status, 200, JSON.stringify(posted.body));
+    const id = posted.body.id as Hex;
+    assert.equal(((await s.board.list()) as { offers: unknown[] }).offers.length, 0, "not on the public board");
+    assert.equal(s.board.mine(bob.address).length, 1, "shown to the player it names");
+    assert.equal(s.board.mine(carolAcct.address).length, 0);
+    // someone else cannot accept it
+    const am = { offerId: id, challenger: carolAcct.address, sessionKey: matchKeyB, salt: rnd() };
+    const asig = await carolAcct.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_ACCEPT_TYPES, primaryType: "Accept", message: am });
+    assert.equal((await s.board.accept({ id, challenger: carolAcct.address, sessionKey: matchKeyB, salt: am.salt, signature: asig }, "5.5.5.5")).status, 403);
+    // the named player declines: it is dead and listed nowhere
+    const wsig = await bobSess.signTypedData({ domain: boardDomain(CFG.chainId, ESCROW), types: BOARD_WITHDRAW_TYPES, primaryType: "Withdraw", message: { offerId: id, who: bob.address } });
+    const declined = await s.board.withdraw({ id, who: bob.address, signature: wsig }, "2.2.2.2");
+    assert.equal(declined.status, 200);
+    assert.equal(declined.body.status, "cancelled");
+    assert.equal(s.board.mine(bob.address).length, 0);
+    assert.equal(s.board.mine(alice.address).length, 0);
+    // a rematch cannot name yourself
+    assert.equal((await s.board.offer({ ...body, to: alice.address }, "1.1.1.1")).status, 400);
   });
 });

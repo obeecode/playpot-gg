@@ -20,6 +20,8 @@ interface Stored {
   salt: Hex;
   /** What a player who walks out of the match loses, in basis points of their stake: 0 (both stakes back) or 2500. Signed by the poster inside the offer. */
   penaltyBps?: number;
+  /** A rematch: only this player can see or accept it. Not part of the signature; the server enforces it. */
+  to?: Address;
   sig: Hex;
   status: BoardStatus;
   createdAt: number;
@@ -244,6 +246,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       sessionKey: s.sessionKey,
       salt: s.salt,
       penaltyBps: s.penaltyBps ?? 0,
+      to: s.to,
       challenger: s.challenger,
       challengerKey: s.challengerKey,
       startBy: s.validBefore,
@@ -378,7 +381,10 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       const cfg = await o.chain.config();
       if (stake < cfg.minStake || stake > cfg.maxStake) return fail(422, "that stake is outside the allowed range");
       const t = now();
-      if (expiry < BigInt(t + 120) || expiry > BigInt(t + 86_400 + 60)) return fail(422, "an offer must last between 2 minutes and 24 hours");
+      const to = b.to === undefined ? undefined : addr(b.to);
+      if (b.to !== undefined && (!to || to === creator)) return fail(400, "a rematch must name the other player");
+      const minLife = to ? 60 : 120;
+      if (expiry < BigInt(t + minLife) || expiry > BigInt(t + 86_400 + 60)) return fail(422, to ? "a rematch offer must last between 1 minute and 24 hours" : "an offer must last between 2 minutes and 24 hours");
       if (offers.size >= maxOffers) return fail(503, "the board is full: try again soon");
       if (busy(creator) >= perCreator) return fail(429, `you already have ${perCreator} live offers: withdraw one first`);
       const message = { creator, stake, expiry, sessionKey, salt, penaltyBps };
@@ -391,7 +397,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       } catch {
         return fail(502, "the chain did not answer: try again");
       }
-      offers.set(id, { id, creator, stake: stake.toString(), expiry: Number(expiry), sessionKey, salt, penaltyBps, sig, status: "open", createdAt: t });
+      offers.set(id, { id, creator, stake: stake.toString(), expiry: Number(expiry), sessionKey, salt, penaltyBps, ...(to ? { to } : {}), sig, status: "open", createdAt: t });
       save();
       log(`board: offer ${id} by ${creator}`);
       return ok({ id });
@@ -408,6 +414,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       const s = offers.get(offerId);
       if (!s || s.status !== "open") return fail(409, s?.status === "accepted" ? "someone else just accepted this offer" : "this offer is no longer open");
       if (s.creator === challenger) return fail(422, "you cannot accept your own offer");
+      if (s.to && s.to !== challenger) return fail(403, "this rematch was offered to someone else");
       if (sessionKey === s.sessionKey) return fail(422, "bad key");
       if (busy(challenger) >= perCreator) return fail(429, "you have too many live offers and acceptances: finish one first");
       const cfg = await o.chain.config();
@@ -518,12 +525,13 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       if (!s) return fail(404, "no such offer");
       if (s.status === "started") return fail(409, "this match has already started");
       if (s.status !== "open" && s.status !== "accepted") return ok(view(s));
-      if (who !== s.creator && who !== s.challenger) return fail(403, "you are not a player in this offer");
+      const declining = !!s.to && who === s.to && s.status === "open";
+      if (who !== s.creator && who !== s.challenger && !declining) return fail(403, "you are not a player in this offer");
       const cfg = await o.chain.config();
       const bad = await authorize(who, { domain: boardDomain(cfg.chainId, cfg.escrow), types: BOARD_WITHDRAW_TYPES, primaryType: "Withdraw", message: { offerId, who } }, sig, b.session, cfg);
       if (bad) return bad;
       if (s.starting) return fail(409, "this match is starting right now");
-      if (who === s.creator) s.status = "cancelled";
+      if (who === s.creator || declining) { s.status = "cancelled"; if (declining) s.note = "declined"; }
       else reopen(s, "the challenger backed out");
       save();
       return ok(view(s));
@@ -558,7 +566,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
     },
     async list() {
       tick();
-      const open = [...offers.values()].filter((s) => s.status === "open").sort((a, b) => b.createdAt - a.createdAt);
+      const open = [...offers.values()].filter((s) => s.status === "open" && !s.to).sort((a, b) => b.createdAt - a.createdAt);
       return { now: now(), offers: open.map(view) };
     },
     get(id) {
@@ -580,7 +588,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
       const x = addr(a);
       if (!x) return [];
       return [...offers.values()]
-        .filter((s) => (s.creator === x || s.challenger === x) && (s.status === "open" || s.status === "accepted" || (s.status === "started" && now() - (s.acceptedAt ?? s.createdAt) < 600)))
+        .filter((s) => (s.creator === x || s.challenger === x || (s.to === x && s.status === "open")) && (s.status === "open" || s.status === "accepted" || (s.status === "started" && now() - (s.acceptedAt ?? s.createdAt) < 600)))
         .map(view);
     },
   };
