@@ -272,7 +272,7 @@ export function createFightBoard(o: BoardOptions): FightBoard {
 
   const busy = (a: Address) => {
     let n = 0;
-    for (const s of offers.values()) if ((s.status === "open" || s.status === "accepted") && (s.creator === a || s.challenger === a)) n++;
+    for (const s of offers.values()) if ((s.status === "open" || s.status === "accepted") && !(s.to && s.status === "open") && (s.creator === a || s.challenger === a)) n++;
     return n;
   };
 
