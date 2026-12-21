@@ -186,8 +186,8 @@ export function createFightBoard(o: BoardOptions): FightBoard {
   const perCreator = o.maxOffersPerCreator ?? 3;
   const maxOffers = o.maxOffers ?? 500;
   const log = o.log ?? (() => {});
-  const byIp = new RateLimiter(30, 60_000);
-  const byAddr = new RateLimiter(20, 60_000);
+  const byIp = new RateLimiter(120, 60_000);
+  const byAddr = new RateLimiter(60, 60_000);
   const offers = new Map<string, Stored>();
 
   if (o.file && existsSync(o.file)) {
