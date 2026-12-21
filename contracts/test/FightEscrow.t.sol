@@ -263,10 +263,10 @@ contract FightEscrowTest is FightFixture {
         bytes memory sigZero = _sig(PK_REF, _digest(id, zero));
         vm.expectRevert(FightEscrow.BadParam.selector);
         escrow.settle(id, zero, "", "", sigZero);
-        FightEscrow.Verdict memory four = _verdict(4, 0, 0);
-        bytes memory sigFour = _sig(PK_REF, _digest(id, four));
+        FightEscrow.Verdict memory six = _verdict(6, 0, 0); // 1 to 5 are real outcomes (4 and 5: a player defaulted)
+        bytes memory sigSix = _sig(PK_REF, _digest(id, six));
         vm.expectRevert(FightEscrow.BadParam.selector);
-        escrow.settle(id, four, "", "", sigFour);
+        escrow.settle(id, six, "", "", sigSix);
     }
 
     function test_voidRefundsBothWithoutRake() public {

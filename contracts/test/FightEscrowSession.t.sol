@@ -32,7 +32,7 @@ contract FightEscrowSessionTest is FightFixture {
     }
 
     function _terms(uint256 stake, bytes32 salt) internal view returns (FightEscrow.Terms memory t) {
-        t = FightEscrow.Terms(p1, p2, k1, k2, stake, uint64(block.timestamp + 1 hours), salt);
+        t = FightEscrow.Terms(p1, p2, k1, k2, stake, uint64(block.timestamp + 1 hours), salt, 0);
     }
 
     function _start(FightEscrow.Terms memory t) internal returns (uint256) {
@@ -108,7 +108,7 @@ contract FightEscrowSessionTest is FightFixture {
 
     function test_anExpiredSessionStartsNothing() public {
         vm.warp(block.timestamp + 7 days + 1);
-        FightEscrow.Terms memory t = FightEscrow.Terms(p1, p2, k1, k2, STAKE, uint64(block.timestamp + 1 hours), bytes32("a"));
+        FightEscrow.Terms memory t = FightEscrow.Terms(p1, p2, k1, k2, STAKE, uint64(block.timestamp + 1 hours), bytes32("a"), 0);
         bytes32 d = escrow.startSessionDigest(t);
         bytes memory a = _sign(PK_S1, d);
         bytes memory b = _sign(PK_S2, d);
@@ -191,5 +191,79 @@ contract FightEscrowSessionTest is FightFixture {
         assertEq(escrow.claimable(p2), STAKE);
         assertEq(escrow.claimable(s1), 0);
         assertEq(escrow.claimable(s2), 0);
+    }
+
+    // ---------------------------------------------------------------- walking out of a match (the disconnect penalty)
+
+    function _termsP(uint256 stake, bytes32 salt, uint16 penaltyBps) internal view returns (FightEscrow.Terms memory t) {
+        t = FightEscrow.Terms(p1, p2, k1, k2, stake, uint64(block.timestamp + 1 hours), salt, penaltyBps);
+    }
+
+    function _finishWith(uint256 id, uint8 outcome) internal {
+        FightEscrow.Verdict memory v = FightEscrow.Verdict(outcome, REC, 0, 0);
+        bytes32 h = keccak256(abi.encode(escrow.RESULT_TYPEHASH(), id, v.outcome, v.record, v.p1Score, v.p2Score));
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", escrow.domainSeparator(), h));
+        vm.prank(relayer);
+        escrow.settle(id, v, "", "", _sign(PK_REF, digest));
+        vm.warp(block.timestamp + WINDOW + 1);
+        escrow.finalize(id);
+    }
+
+    function test_aDefaultWithA25PercentPenaltyPaysTheAgreedSplit() public {
+        // $10 stakes. The defaulter keeps $7.50. The other player gets $10 back plus the $2.50 penalty less PlayPot's 10% ($0.25). No rake.
+        uint256 id = _start(_termsP(10e6, bytes32("a"), 2500));
+        assertEq(escrow.getMatch(id).penaltyBps, 2500);
+        _finishWith(id, 4); // player 1 defaulted
+        assertEq(escrow.claimable(p1), 7_500_000);
+        assertEq(escrow.claimable(p2), 12_250_000);
+        assertEq(escrow.claimable(treasury), 250_000);
+        assertEq(escrow.claimable(p1) + escrow.claimable(p2) + escrow.claimable(treasury), 20e6);
+    }
+
+    function test_theSecondPlayerCanDefaultToo() public {
+        uint256 id = _start(_termsP(10e6, bytes32("a"), 2500));
+        _finishWith(id, 5);
+        assertEq(escrow.claimable(p2), 7_500_000);
+        assertEq(escrow.claimable(p1), 12_250_000);
+        assertEq(escrow.claimable(treasury), 250_000);
+    }
+
+    function test_aDefaultWithNoPenaltyRefundsBothAndTakesNothing() public {
+        uint256 id = _start(_termsP(10e6, bytes32("a"), 0));
+        _finishWith(id, 4);
+        assertEq(escrow.claimable(p1), 10e6);
+        assertEq(escrow.claimable(p2), 10e6);
+        assertEq(escrow.claimable(treasury), 0);
+    }
+
+    function test_aPenaltyLargerThanTheLimitIsRefusedAtStart() public {
+        FightEscrow.Terms memory t = _termsP(10e6, bytes32("a"), 5001);
+        bytes32 d = escrow.startSessionDigest(t);
+        bytes memory a = _sign(PK_S1, d);
+        bytes memory b = _sign(PK_S2, d);
+        vm.prank(relayer);
+        vm.expectRevert(FightEscrow.BadParam.selector);
+        escrow.startWithSessions(t, a, b);
+    }
+
+    function test_thePenaltyIsPartOfWhatTheSessionKeySigned() public {
+        // The relayer cannot raise the penalty after the players signed: a different penalty means a different digest.
+        FightEscrow.Terms memory signed = _termsP(10e6, bytes32("a"), 0);
+        bytes32 d = escrow.startSessionDigest(signed);
+        bytes memory a = _sign(PK_S1, d);
+        bytes memory b = _sign(PK_S2, d);
+        FightEscrow.Terms memory changed = _termsP(10e6, bytes32("a"), 2500);
+        vm.prank(relayer);
+        vm.expectRevert();
+        escrow.startWithSessions(changed, a, b);
+    }
+
+    function test_aDefaultLosesNothingToRounding() public {
+        // $15 stakes: penalty $3.75, fee $0.375. Nothing is lost to rounding.
+        uint256 id = _start(_termsP(15e6, bytes32("a"), 2500));
+        _finishWith(id, 4);
+        assertEq(escrow.claimable(p1) + escrow.claimable(p2) + escrow.claimable(treasury), 30e6);
+        assertEq(escrow.claimable(treasury), 375_000);
+        assertEq(escrow.claimable(p1), 11_250_000);
     }
 }

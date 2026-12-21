@@ -215,7 +215,7 @@ contract FightEscrowGaslessTest is FightFixture {
     // ---- start with two signatures: nothing locks until both press Start ----
 
     function _terms(uint256 validBefore, uint256 stake) internal view returns (FightEscrow.Terms memory t) {
-        t = FightEscrow.Terms(p1, p2, k1, k2, stake, uint64(validBefore), keccak256("salt"));
+        t = FightEscrow.Terms(p1, p2, k1, k2, stake, uint64(validBefore), keccak256("salt"), 0);
     }
 
     function test_startTakesBothStakesInOneCallAndOnlyForTheSignedTerms() public {

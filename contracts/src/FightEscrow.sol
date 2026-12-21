@@ -36,7 +36,9 @@ interface IPermitToken {
 ///    refunds both stakes and returns the bond.
 ///  - concede() lets a player forfeit at any time while the match is active.
 ///  - abort() refunds both stakes if nothing settled by the deadline.
-/// Outcomes: 1 player 1 wins, 2 player 2 wins, 3 void (both stakes back, no rake).
+/// Outcomes: 1 player 1 wins, 2 player 2 wins, 3 void (both stakes back, no rake), 4 player 1 defaulted, 5 player 2 defaulted (a player
+/// left and did not come back). A default pays out by the penalty both players agreed to when the match started: none (both stakes
+/// back) or a share of the defaulter's stake, which goes to the other player less PlayPot's fee on the penalty. No rake on a default.
 /// Payouts are credited and pulled with claim(). No proxies. Pause only stops new offers and challenges.
 contract FightEscrow {
     enum Status {
@@ -50,6 +52,13 @@ contract FightEscrow {
     uint8 internal constant O_P1 = 1;
     uint8 internal constant O_P2 = 2;
     uint8 internal constant O_VOID = 3;
+    uint8 internal constant O_P1_DEFAULT = 4;
+    uint8 internal constant O_P2_DEFAULT = 5;
+    uint8 internal constant O_MAX = 5;
+
+    /// The most a match may take from a defaulter, and PlayPot's share of whatever is taken (10% of the penalty only).
+    uint16 public constant MAX_PENALTY_BPS = 5000;
+    uint16 public constant PENALTY_FEE_BPS = 1000;
 
     uint16 public constant MAX_RAKE_BPS = 1000;
 
@@ -62,7 +71,7 @@ contract FightEscrow {
     bytes32 public constant OFFER_INTENT_TYPEHASH = keccak256("PlayPotFightOffer(address escrow,address creator,uint256 stake,uint64 expiry,address sessionKey)");
     bytes32 public constant CHALLENGE_INTENT_TYPEHASH = keccak256("PlayPotFightChallenge(address escrow,uint256 id,address challenger,address sessionKey)");
     bytes32 public constant START_INTENT_TYPEHASH = keccak256(
-        "PlayPotFightStart(address escrow,address creator,address challenger,uint256 stake,address creatorKey,address challengerKey,uint64 validBefore,bytes32 salt)"
+        "PlayPotFightStart(address escrow,address creator,address challenger,uint256 stake,address creatorKey,address challengerKey,uint64 validBefore,bytes32 salt,uint16 penaltyBps)"
     );
     bytes32 public constant CANCEL_TYPEHASH = keccak256("CancelOffer(uint256 id,uint256 deadline)");
     bytes32 public constant CONCEDE_TYPEHASH = keccak256("Concede(uint256 id,address player,uint256 deadline)");
@@ -94,7 +103,7 @@ contract FightEscrow {
 
     /// What the referee signs about a finished match.
     struct Verdict {
-        uint8 outcome; // 1 player 1 wins, 2 player 2 wins, 3 void
+        uint8 outcome; // 1 player 1 wins, 2 player 2 wins, 3 void, 4 player 1 defaulted, 5 player 2 defaulted
         bytes32 record; // head hash of the referee's signed match record
         uint8 p1Score;
         uint8 p2Score;
@@ -118,6 +127,7 @@ contract FightEscrow {
         uint256 stake;
         uint64 validBefore;
         bytes32 salt;
+        uint16 penaltyBps; // what a player who walks out of the match loses: 0 (nothing, both stakes back) up to MAX_PENALTY_BPS of their stake
     }
 
     struct Match {
@@ -129,6 +139,7 @@ contract FightEscrow {
         address arbiter;
         uint256 stake;
         uint16 rakeBps;
+        uint16 penaltyBps;
         Status status;
         uint64 deadline;
         uint64 windowEnd; // end of the challenge window while Proposed, the arbiter's deadline while Disputed
@@ -332,10 +343,10 @@ contract FightEscrow {
         if (challenger == address(0) || challenger == o.creator || sessionKey == address(0) || sessionKey == o.sessionKey) revert BadParam();
         o.open = false;
         stake = o.stake;
-        _begin(id, o.creator, challenger, o.sessionKey, sessionKey, stake);
+        _begin(id, o.creator, challenger, o.sessionKey, sessionKey, stake, 0);
     }
 
-    function _begin(uint256 id, address p1, address p2, address key1, address key2, uint256 stake) internal {
+    function _begin(uint256 id, address p1, address p2, address key1, address key2, uint256 stake, uint16 penaltyBps) internal {
         Match storage m = _matches[id];
         m.p1 = p1;
         m.p2 = p2;
@@ -345,6 +356,7 @@ contract FightEscrow {
         m.arbiter = arbiter;
         m.stake = stake;
         m.rakeBps = rakeBpsFor(stake * 2);
+        m.penaltyBps = penaltyBps;
         m.status = Status.Active;
         m.deadline = uint64(block.timestamp) + matchDuration + abortGrace;
         emit Challenged(id, p1, p2, key1, key2, stake, m.referee);
@@ -355,7 +367,7 @@ contract FightEscrow {
     /// The nonce both players' USDC authorizations must carry for these exact terms.
     function startNonce(Terms calldata t) public view returns (bytes32) {
         return keccak256(
-            abi.encode(START_INTENT_TYPEHASH, address(this), t.creator, t.challenger, t.stake, t.creatorKey, t.challengerKey, t.validBefore, t.salt)
+            abi.encode(START_INTENT_TYPEHASH, address(this), t.creator, t.challenger, t.stake, t.creatorKey, t.challengerKey, t.validBefore, t.salt, t.penaltyBps)
         );
     }
 
@@ -367,11 +379,12 @@ contract FightEscrow {
         if (
             t.creator == address(0) || t.challenger == address(0) || t.creator == t.challenger || t.creatorKey == address(0)
                 || t.challengerKey == address(0) || t.creatorKey == t.challengerKey || t.stake < minStake || t.stake > maxStake
+                || t.penaltyBps > MAX_PENALTY_BPS
         ) revert BadParam();
         if (block.timestamp > t.validBefore) revert TooLate();
         if (creatorAuth.validBefore != t.validBefore || challengerAuth.validBefore != t.validBefore) revert BadParam();
         id = nextId++;
-        _begin(id, t.creator, t.challenger, t.creatorKey, t.challengerKey, t.stake);
+        _begin(id, t.creator, t.challenger, t.creatorKey, t.challengerKey, t.stake, t.penaltyBps);
         bytes32 nonce = startNonce(t);
         IERC3009 tk = IERC3009(address(token));
         tk.receiveWithAuthorization(t.creator, address(this), t.stake, creatorAuth.validAfter, t.validBefore, nonce, creatorAuth.signature);
@@ -387,7 +400,7 @@ contract FightEscrow {
     bytes32 public constant END_SESSION_TYPEHASH = keccak256("PlayPotEndSession(address escrow,address owner,uint256 nonce)");
     /// What the session key signs for each player to start a match: the same terms the USDC-authorization path signs, under its own hash.
     bytes32 public constant START_SESSION_TYPEHASH = keccak256(
-        "PlayPotFightStartBySession(address escrow,address creator,address challenger,uint256 stake,address creatorKey,address challengerKey,uint64 validBefore,bytes32 salt)"
+        "PlayPotFightStartBySession(address escrow,address creator,address challenger,uint256 stake,address creatorKey,address challengerKey,uint64 validBefore,bytes32 salt,uint16 penaltyBps)"
     );
     uint64 public constant MAX_SESSION = 7 days;
 
@@ -422,7 +435,7 @@ contract FightEscrow {
     function startSessionDigest(Terms calldata t) public view returns (bytes32) {
         return _typed(
             keccak256(
-                abi.encode(START_SESSION_TYPEHASH, address(this), t.creator, t.challenger, t.stake, t.creatorKey, t.challengerKey, t.validBefore, t.salt)
+                abi.encode(START_SESSION_TYPEHASH, address(this), t.creator, t.challenger, t.stake, t.creatorKey, t.challengerKey, t.validBefore, t.salt, t.penaltyBps)
             )
         );
     }
@@ -465,6 +478,7 @@ contract FightEscrow {
         if (
             t.creator == address(0) || t.challenger == address(0) || t.creator == t.challenger || t.creatorKey == address(0)
                 || t.challengerKey == address(0) || t.creatorKey == t.challengerKey || t.stake < minStake || t.stake > maxStake
+                || t.penaltyBps > MAX_PENALTY_BPS
         ) revert BadParam();
         if (block.timestamp > t.validBefore) revert TooLate();
         bytes32 used = startNonce(t);
@@ -474,7 +488,7 @@ contract FightEscrow {
         _useSession(t.creator, digest, creatorSig, t.stake);
         _useSession(t.challenger, digest, challengerSig, t.stake);
         id = nextId++;
-        _begin(id, t.creator, t.challenger, t.creatorKey, t.challengerKey, t.stake);
+        _begin(id, t.creator, t.challenger, t.creatorKey, t.challengerKey, t.stake, t.penaltyBps);
         SessionPocket(sessions[t.creator].pocket).pull(t.creator, t.stake);
         SessionPocket(sessions[t.challenger].pocket).pull(t.challenger, t.stake);
     }
@@ -500,7 +514,7 @@ contract FightEscrow {
     function settle(uint256 id, Verdict calldata v, bytes calldata sig1, bytes calldata sig2, bytes calldata sigRef) external {
         Match storage m = _matches[id];
         if (m.status != Status.Active && m.status != Status.Proposed) revert WrongStatus();
-        if (v.outcome < O_P1 || v.outcome > O_VOID) revert BadParam();
+        if (v.outcome < O_P1 || v.outcome > O_MAX) revert BadParam();
 
         bytes32 digest = resultDigest(id, v.outcome, v.record, v.p1Score, v.p2Score);
         bool ok1 = _check(digest, sig1, m.key1);
@@ -567,7 +581,7 @@ contract FightEscrow {
         if (m.status != Status.Disputed) revert WrongStatus();
         if (msg.sender != m.arbiter) revert NotArbiter();
         if (block.timestamp >= m.windowEnd) revert TooLate();
-        if (outcome < O_P1 || outcome > O_VOID) revert BadParam();
+        if (outcome < O_P1 || outcome > O_MAX) revert BadParam();
         uint256 bond = m.bond;
         address disputer = m.disputer;
         bool disputerWrong = outcome == m.outcome;
@@ -685,9 +699,19 @@ contract FightEscrow {
     function _finish(uint256 id, Match storage m, uint8 outcome) internal {
         m.status = Status.Settled;
         uint256 stake = m.stake;
-        if (outcome == O_VOID) {
+        if (outcome == O_VOID || ((outcome == O_P1_DEFAULT || outcome == O_P2_DEFAULT) && m.penaltyBps == 0)) {
+            // Void, or a default in a match with no penalty: both stakes back, no rake.
             _credit(m.p1, stake);
             _credit(m.p2, stake);
+        } else if (outcome == O_P1_DEFAULT || outcome == O_P2_DEFAULT) {
+            // The defaulter loses the agreed share of their stake. The other player gets their own stake back plus that share, less
+            // PlayPot's fee on the penalty only. There is no winner, so there is no rake.
+            uint256 penalty = (stake * m.penaltyBps) / 10_000;
+            uint256 fee = (penalty * PENALTY_FEE_BPS) / 10_000;
+            (address defaulter, address stayer) = outcome == O_P1_DEFAULT ? (m.p1, m.p2) : (m.p2, m.p1);
+            _credit(defaulter, stake - penalty);
+            _credit(stayer, stake + penalty - fee);
+            if (fee > 0) _credit(treasury, fee);
         } else {
             uint256 pot = stake * 2;
             uint256 rake = (pot * m.rakeBps) / 10_000;

@@ -4997,6 +4997,19 @@ export const fightEscrowAbi = [
   },
   {
     "type": "function",
+    "name": "MAX_PENALTY_BPS",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint16",
+        "internalType": "uint16"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "MAX_RAKE_BPS",
     "inputs": [],
     "outputs": [
@@ -5030,6 +5043,19 @@ export const fightEscrowAbi = [
         "name": "",
         "type": "bytes32",
         "internalType": "bytes32"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "PENALTY_FEE_BPS",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint16",
+        "internalType": "uint16"
       }
     ],
     "stateMutability": "view"
@@ -5710,6 +5736,11 @@ export const fightEscrowAbi = [
             "internalType": "uint16"
           },
           {
+            "name": "penaltyBps",
+            "type": "uint16",
+            "internalType": "uint16"
+          },
+          {
             "name": "status",
             "type": "uint8",
             "internalType": "enum FightEscrow.Status"
@@ -6303,6 +6334,11 @@ export const fightEscrowAbi = [
             "name": "salt",
             "type": "bytes32",
             "internalType": "bytes32"
+          },
+          {
+            "name": "penaltyBps",
+            "type": "uint16",
+            "internalType": "uint16"
           }
         ]
       }
@@ -6359,6 +6395,11 @@ export const fightEscrowAbi = [
             "name": "salt",
             "type": "bytes32",
             "internalType": "bytes32"
+          },
+          {
+            "name": "penaltyBps",
+            "type": "uint16",
+            "internalType": "uint16"
           }
         ]
       }
@@ -6434,6 +6475,11 @@ export const fightEscrowAbi = [
             "name": "salt",
             "type": "bytes32",
             "internalType": "bytes32"
+          },
+          {
+            "name": "penaltyBps",
+            "type": "uint16",
+            "internalType": "uint16"
           }
         ]
       },
@@ -6534,6 +6580,11 @@ export const fightEscrowAbi = [
             "name": "salt",
             "type": "bytes32",
             "internalType": "bytes32"
+          },
+          {
+            "name": "penaltyBps",
+            "type": "uint16",
+            "internalType": "uint16"
           }
         ]
       },
